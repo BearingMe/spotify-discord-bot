@@ -171,8 +171,7 @@ impl Sink for SpotifySink {
         );
         if !self.bridge.is_attached() {
             // librespot's player thread expects sinks to pace decoded packets.
-            // Keep the Spotify timeline real-time even while Discord is absent
-            // or a local-file track temporarily owns the voice connection.
+            // Keep the Spotify timeline real-time while Discord is absent.
             thread::sleep(playback_duration);
             return Ok(());
         }
@@ -235,5 +234,23 @@ mod tests {
         let mut output = [0; 8];
         assert_eq!(reader.read(&mut output).unwrap(), output.len());
         assert_eq!(output, [2; 8]);
+    }
+
+    #[tokio::test]
+    async fn spotify_pcm_stream_is_playable_by_songbird() {
+        let bridge = Arc::new(AudioBridge::new());
+        let reader = bridge.attach();
+        let input: songbird::input::Input =
+            songbird::input::RawAdapter::new(reader, 44_100, 2).into();
+
+        let playable = input
+            .make_playable_async(
+                songbird::input::codecs::get_codec_registry(),
+                songbird::input::codecs::get_probe(),
+            )
+            .await
+            .expect("Songbird must have the PCM decoder for the Spotify stream");
+
+        assert!(playable.is_playable());
     }
 }

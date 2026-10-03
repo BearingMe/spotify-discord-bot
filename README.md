@@ -1,13 +1,12 @@
 # Voice Room Bot
 
-A Windows-compatible Discord voice bot written in Rust. It advertises an unofficial Spotify Connect receiver and can send its audio into one Discord voice channel. It can also play local audio files from `music/`.
+A Windows-compatible Discord voice bot written in Rust. It advertises an unofficial Spotify Connect receiver and can send its audio into one Discord voice channel.
 
 ## Commands
 
 - `/join` — join your voice channel and route the Spotify Connect receiver into it.
 - `/leave` — stop audio and disconnect from the current voice channel.
 - `/status` — show Spotify authentication and voice connection status.
-- `/play file:<name>` — play a local audio file from `music/` (AAC, FLAC, M4A, MP3, OGG, or WAV). The bot joins your current voice channel automatically.
 
 ## Windows setup
 
@@ -16,7 +15,7 @@ A Windows-compatible Discord voice bot written in Rust. It advertises an unoffic
 3. Invite the bot to your server with the `bot` and `applications.commands` scopes, and grant it View Channels, Connect, and Speak permissions.
 4. Copy `.env.example` to `.env`, set `DISCORD_TOKEN`, and add the Discord user IDs allowed to control the bot to `BOT_CONTROL_USER_IDS` (comma-separated). Optionally set `SPOTIFY_DEVICE_NAME`.
 5. Optionally set `DISCORD_GUILD_ID` to your server ID. Guild-scoped commands appear quickly; global slash-command registration can take longer.
-6. Spotify Connect requires a Spotify Premium account. Put authorized local audio files in `music/` if you also want to use `/play`.
+6. Spotify Connect requires a Spotify Premium account.
 7. From this folder, run:
 
    ```powershell
@@ -48,11 +47,10 @@ Spotify credentials are stored in the current Windows user's Credential Manager.
 cargo build --release
 ```
 
-The executable is `target\release\voice-room-bot.exe`. Keep `.env` and the `music` folder alongside it when launching. Spotify device authorization is performed in the Spotify app; desktop audio capture, virtual cables, and FFmpeg are not used.
+The executable is `target\release\voice-room-bot.exe`. Keep `.env` alongside it when launching. Spotify device authorization is performed in the Spotify app; desktop audio capture, virtual cables, and FFmpeg are not used.
 
 ## Notes
 
 - Required Discord gateway intents: Guilds and Guild Voice States (both are enabled in the app).
-- Local playback accepts AAC, FLAC, M4A, MP3, OGG, and WAV files. `/play` replaces the current audio source; there is no local-file queue.
 - Only IDs listed in `BOT_CONTROL_USER_IDS` can invoke commands. A controller must be in the bot's current voice channel to leave it, and the bot serves one voice channel across all servers at a time.
 - Spotify Connect discovery is local-network based. VPNs, guest Wi-Fi isolation, or restrictive firewalls can prevent the phone from seeing the receiver.

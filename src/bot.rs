@@ -1,6 +1,5 @@
 use std::{
     collections::VecDeque,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
@@ -9,9 +8,9 @@ use crate::{audio_bridge::AudioBridge, config::Config, spotify::SpotifyReceiver}
 use anyhow::{Context as _, Result, bail};
 use serenity::{
     all::{
-        Command, CommandInteraction, CommandOptionType, CreateCommand, CreateCommandOption,
-        CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse,
-        Interaction, Permissions, Ready, VoiceState,
+        Command, CommandInteraction, CreateCommand, CreateInteractionResponse,
+        CreateInteractionResponseMessage, EditInteractionResponse, Interaction, Permissions, Ready,
+        VoiceState,
     },
     async_trait,
     gateway::{ConnectionStage, ShardStageUpdateEvent},
@@ -20,10 +19,7 @@ use serenity::{
 };
 use songbird::{
     SerenityInit,
-    input::{
-        File, Input, RawAdapter,
-        codecs::{get_codec_registry, get_probe},
-    },
+    input::{Input, RawAdapter},
 };
 use tokio::sync::{Mutex, watch};
 use tracing::{error, info, warn};
@@ -135,8 +131,6 @@ pub async fn run(
     reporter.set_discord("Connecting");
     reporter.set_spotify("Starting");
     reporter.set_voice("Not connected");
-    std::fs::create_dir_all("music").context("could not create the music folder")?;
-
     let audio_bridge = Arc::new(AudioBridge::new());
     let (spotify_seek_sender, spotify_seek_receiver) = tokio::sync::mpsc::unbounded_channel();
     let spotify_receiver = Arc::new(SpotifyReceiver::new(
@@ -249,16 +243,6 @@ impl EventHandler for Handler {
                 .description("Join your voice channel and play the Spotify Connect receiver"),
             CreateCommand::new("leave").description("Stop audio and leave the voice channel"),
             CreateCommand::new("status").description("Show Spotify and voice connection status"),
-            CreateCommand::new("play")
-                .description("Play a local audio file from the music folder")
-                .add_option(
-                    CreateCommandOption::new(
-                        CommandOptionType::String,
-                        "file",
-                        "File name in the music folder, including its extension",
-                    )
-                    .required(true),
-                ),
         ];
 
         let result = if let Some(guild_id) = self.config.guild_scope {
@@ -338,7 +322,6 @@ impl EventHandler for Handler {
             "join" => join_command(&ctx, &command, self).await,
             "leave" => leave_command(&ctx, &command, self).await,
             "status" => status_command(&ctx, &command, self).await,
-            "play" => play_command(&ctx, &command, self).await,
             _ => {}
         }
     }
@@ -615,106 +598,6 @@ async fn status_command(ctx: &Context, command: &CommandInteraction, handler: &H
     reply(ctx, command, format!("{voice_status} {spotify_status}")).await;
 }
 
-async fn play_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
-    if command.defer_ephemeral(&ctx.http).await.is_err() {
-        warn!("Failed to acknowledge /play interaction");
-        return;
-    }
-
-    let result = play_local_file(ctx, command, handler).await;
-    let message = match result {
-        Ok((path, channel_id)) => format!(
-            "Playing `{}` in <#{channel_id}>.",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        ),
-        Err(err) => format!("Couldn't play that file: {err:#}"),
-    };
-    edit_reply(ctx, command, message).await;
-}
-
-async fn play_local_file(
-    ctx: &Context,
-    command: &CommandInteraction,
-    handler: &Handler,
-) -> Result<(PathBuf, serenity::all::ChannelId)> {
-    let (guild_id, channel_id) = caller_voice_channel(ctx, command)
-        .map_err(anyhow::Error::msg)
-        .context("join a voice channel first")?;
-    let requested_name = command
-        .data
-        .options
-        .iter()
-        .find(|option| option.name == "file")
-        .and_then(|option| option.value.as_str())
-        .context("select a file name")?;
-    let path = resolve_audio_file(requested_name)?;
-    let playable: Input = File::new(path.clone()).into();
-    let playable = playable
-        .make_playable_async(get_codec_registry(), get_probe())
-        .await
-        .context("unsupported or unreadable audio file")?;
-
-    let Some(manager) = songbird::get(ctx).await else {
-        bail!("voice support is unavailable");
-    };
-    preflight_voice_channel(ctx, guild_id, channel_id, &handler.reporter).await?;
-    let _operation = handler.voice_operation.lock().await;
-    clear_stale_owner(&manager, &handler.voice_owner, &handler.audio_bridge).await;
-    let conflict = {
-        let active = *handler.voice_owner.lock().await;
-        if let Some(active) = active
-            && active
-                != (VoiceOwner {
-                    guild_id,
-                    channel_id,
-                })
-        {
-            Some(format!(
-                "the bot is already serving <#{}>; join that channel first",
-                active.channel_id
-            ))
-        } else if let Some(active_channel) = active_channel(&manager, guild_id).await
-            && active_channel != channel_id
-        {
-            Some(format!(
-                "the bot is already in <#{active_channel}>; join that channel first"
-            ))
-        } else {
-            None
-        }
-    };
-    if let Some(message) = conflict {
-        bail!("{message}");
-    }
-
-    info!(%guild_id, caller_id = %command.user.id, %channel_id, "Requesting Discord voice connection for local playback");
-    let call = match manager.join(guild_id, channel_id).await {
-        Ok(call) => call,
-        Err(err) => {
-            let gateway_response_timeout = err.should_leave_server();
-            warn!(%err, %guild_id, %channel_id, gateway_response_timeout, "Discord voice connection for local playback failed");
-            handler
-                .reporter
-                .event(format!("Local playback voice join failed: {err}"));
-            if let Err(cleanup_err) = manager.remove(guild_id).await {
-                warn!(%cleanup_err, %guild_id, "Failed to clean up after Discord voice connection failure");
-            }
-            return Err(err).context("could not connect to your voice channel");
-        }
-    };
-    handler.audio_bridge.detach();
-    call.lock().await.play_only_input(playable);
-    *handler.voice_owner.lock().await = Some(VoiceOwner {
-        guild_id,
-        channel_id,
-    });
-    handler.reporter.set_voice(format!("Channel {channel_id}"));
-    handler
-        .reporter
-        .event(format!("Playing local audio in channel {channel_id}"));
-    Ok((path, channel_id))
-}
-
 async fn clear_stale_owner(
     manager: &songbird::Songbird,
     owner: &Mutex<Option<VoiceOwner>>,
@@ -746,33 +629,6 @@ async fn active_channel(
         .await
         .current_channel()
         .map(|channel_id| serenity::all::ChannelId::new(channel_id.0.get()))
-}
-
-fn resolve_audio_file(file_name: &str) -> Result<PathBuf> {
-    let requested = Path::new(file_name);
-    if requested.components().count() != 1 || requested.file_name().is_none() {
-        bail!("provide a file name only, not a path");
-    }
-
-    let extension = requested
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if !matches!(
-        extension.as_str(),
-        "aac" | "flac" | "m4a" | "mp3" | "ogg" | "wav"
-    ) {
-        bail!("supported file types are AAC, FLAC, M4A, MP3, OGG, and WAV");
-    }
-
-    let path = Path::new("music").join(requested);
-    let metadata =
-        std::fs::symlink_metadata(&path).context("file not found in the music folder")?;
-    if !metadata.file_type().is_file() {
-        bail!("the selected item is not a regular file");
-    }
-    Ok(path)
 }
 
 fn caller_voice_channel(
