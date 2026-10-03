@@ -1,0 +1,692 @@
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+
+use crate::{audio_bridge::AudioBridge, config::Config, spotify::SpotifyReceiver};
+use anyhow::{Context as _, Result, bail};
+use serenity::{
+    all::{
+        Command, CommandInteraction, CommandOptionType, CreateCommand, CreateCommandOption,
+        CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse,
+        Interaction, Ready, VoiceState,
+    },
+    async_trait,
+    gateway::{ConnectionStage, ShardStageUpdateEvent},
+    model::gateway::GatewayIntents,
+    prelude::{Client, Context, EventHandler},
+};
+use songbird::{
+    SerenityInit,
+    input::{
+        File, Input, RawAdapter,
+        codecs::{get_codec_registry, get_probe},
+    },
+};
+use tokio::sync::{Mutex, watch};
+use tracing::{error, info, warn};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VoiceOwner {
+    guild_id: serenity::all::GuildId,
+    channel_id: serenity::all::ChannelId,
+}
+
+struct Handler {
+    config: Config,
+    audio_bridge: Arc<AudioBridge>,
+    spotify_receiver: Arc<SpotifyReceiver>,
+    voice_owner: Arc<Mutex<Option<VoiceOwner>>>,
+    spotify_seek_receiver: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
+    reporter: StatusReporter,
+}
+
+#[derive(Clone, Debug)]
+pub struct BotStatus {
+    pub phase: String,
+    pub discord: String,
+    pub spotify: String,
+    pub voice: String,
+    pub error: Option<String>,
+    pub activity: VecDeque<String>,
+}
+
+impl Default for BotStatus {
+    fn default() -> Self {
+        Self {
+            phase: "Stopped".to_owned(),
+            discord: "Offline".to_owned(),
+            spotify: "Stopped".to_owned(),
+            voice: "Not connected".to_owned(),
+            error: None,
+            activity: VecDeque::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct StatusReporter {
+    state: Arc<StdMutex<BotStatus>>,
+    sender: watch::Sender<BotStatus>,
+}
+
+impl StatusReporter {
+    pub fn new(sender: watch::Sender<BotStatus>) -> Self {
+        let initial = BotStatus::default();
+        sender.send_replace(initial.clone());
+        let state = Arc::new(StdMutex::new(initial));
+        Self { state, sender }
+    }
+
+    fn update(&self, update: impl FnOnce(&mut BotStatus)) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        update(&mut state);
+        self.sender.send_replace(state.clone());
+    }
+
+    pub fn set_phase(&self, phase: impl Into<String>) {
+        let phase = phase.into();
+        self.update(|status| status.phase = phase);
+    }
+
+    pub fn set_error(&self, error: Option<String>) {
+        self.update(|status| status.error = error);
+    }
+
+    pub fn event(&self, message: impl Into<String>) {
+        let message = message.into();
+        self.update(|status| {
+            status.activity.push_back(message);
+            while status.activity.len() > 8 {
+                status.activity.pop_front();
+            }
+        });
+    }
+
+    fn set_discord(&self, discord: impl Into<String>) {
+        let discord = discord.into();
+        self.update(|status| status.discord = discord);
+    }
+
+    fn set_spotify(&self, spotify: impl Into<String>) {
+        let spotify = spotify.into();
+        self.update(|status| status.spotify = spotify);
+    }
+
+    fn set_voice(&self, voice: impl Into<String>) {
+        let voice = voice.into();
+        self.update(|status| status.voice = voice);
+    }
+}
+
+pub async fn run(
+    config: Config,
+    mut shutdown: watch::Receiver<bool>,
+    reporter: StatusReporter,
+) -> Result<()> {
+    reporter.set_phase("Starting");
+    reporter.set_error(None);
+    reporter.set_discord("Connecting");
+    reporter.set_spotify("Starting");
+    reporter.set_voice("Not connected");
+    std::fs::create_dir_all("music").context("could not create the music folder")?;
+
+    let audio_bridge = Arc::new(AudioBridge::new());
+    let (spotify_seek_sender, spotify_seek_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let spotify_receiver = Arc::new(SpotifyReceiver::new(
+        config.spotify_device_name.clone(),
+        audio_bridge.clone(),
+        spotify_seek_sender,
+    ));
+
+    let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
+    let mut client = Client::builder(&config.discord_token, intents)
+        .event_handler(Handler {
+            config,
+            audio_bridge,
+            spotify_receiver: spotify_receiver.clone(),
+            voice_owner: Arc::new(Mutex::new(None)),
+            spotify_seek_receiver: Mutex::new(Some(spotify_seek_receiver)),
+            reporter: reporter.clone(),
+        })
+        .register_songbird()
+        .await
+        .context("could not create the Discord client")?;
+
+    let (spotify_shutdown_tx, spotify_shutdown_rx) = watch::channel(false);
+    let receiver_task = spotify_receiver.clone();
+    let receiver_reporter = reporter.clone();
+    let spotify_task = tokio::spawn(async move {
+        let mut spotify_shutdown_rx = spotify_shutdown_rx;
+        loop {
+            if *spotify_shutdown_rx.borrow() {
+                break;
+            }
+            if let Err(err) = receiver_task.start(&mut spotify_shutdown_rx).await {
+                if *spotify_shutdown_rx.borrow() {
+                    break;
+                }
+                error!(%err, "Spotify Connect receiver stopped; retrying in 10 seconds");
+                receiver_reporter.event(format!("Spotify receiver retrying: {err}"));
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {},
+                    changed = spotify_shutdown_rx.changed() => {
+                        if changed.is_err() || *spotify_shutdown_rx.borrow_and_update() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    info!("Starting Discord voice bot with Spotify Connect receiver");
+    let shard_manager = client.shard_manager.clone();
+    let mut client_start = Box::pin(client.start());
+    let mut status_tick = tokio::time::interval(Duration::from_millis(500));
+    let result = loop {
+        tokio::select! {
+            result = &mut client_start => {
+                break result.context("Discord client stopped unexpectedly");
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    reporter.set_phase("Stopping");
+                    spotify_shutdown_tx.send_replace(true);
+                    shard_manager.shutdown_all().await;
+                    break client_start.await.context("Discord client stopped unexpectedly");
+                }
+            }
+            _ = status_tick.tick() => {
+                reporter.set_spotify(if spotify_receiver.is_connected() {
+                    "Connected"
+                } else {
+                    "Waiting for Spotify app"
+                });
+            }
+        }
+    };
+
+    spotify_shutdown_tx.send_replace(true);
+    let _ = spotify_task.await;
+    reporter.set_discord("Offline");
+    reporter.set_spotify("Stopped");
+    reporter.set_voice("Not connected");
+    match result {
+        Ok(()) => {
+            reporter.set_phase("Stopped");
+            reporter.event("Bot stopped");
+            Ok(())
+        }
+        Err(err) => {
+            reporter.set_phase("Error");
+            reporter.set_error(Some(format!("{err:#}")));
+            reporter.event(format!("Bot error: {err}"));
+            Err(err)
+        }
+    }
+}
+
+#[async_trait]
+impl EventHandler for Handler {
+    async fn ready(&self, ctx: Context, ready: Ready) {
+        info!(user = %ready.user.name, "Connected to Discord");
+        self.reporter.set_phase("Running");
+        self.reporter.set_discord("Connected");
+        self.reporter
+            .event(format!("Connected to Discord as {}", ready.user.name));
+
+        let commands = vec![
+            CreateCommand::new("join")
+                .description("Join your voice channel and play the Spotify Connect receiver"),
+            CreateCommand::new("leave").description("Stop audio and leave the voice channel"),
+            CreateCommand::new("status").description("Show Spotify and voice connection status"),
+            CreateCommand::new("play")
+                .description("Play a local audio file from the music folder")
+                .add_option(
+                    CreateCommandOption::new(
+                        CommandOptionType::String,
+                        "file",
+                        "File name in the music folder, including its extension",
+                    )
+                    .required(true),
+                ),
+        ];
+
+        let result = if let Some(guild_id) = self.config.guild_scope {
+            serenity::all::GuildId::new(guild_id)
+                .set_commands(&ctx.http, commands)
+                .await
+        } else {
+            Command::set_global_commands(&ctx.http, commands).await
+        };
+
+        if let Err(err) = result {
+            error!(%err, "Failed to register slash commands");
+        }
+
+        let Some(mut seek_receiver) = self.spotify_seek_receiver.lock().await.take() else {
+            return;
+        };
+        let ctx = ctx.clone();
+        let audio_bridge = self.audio_bridge.clone();
+        let voice_owner = self.voice_owner.clone();
+        tokio::spawn(async move {
+            while seek_receiver.recv().await.is_some() {
+                // Coalesce rapid seek/scrub events into one source replacement.
+                while seek_receiver.try_recv().is_ok() {}
+
+                let owner_guard = voice_owner.lock().await;
+                let Some(owner) = *owner_guard else {
+                    continue;
+                };
+                if !audio_bridge.is_attached() {
+                    continue;
+                }
+
+                let Some(manager) = songbird::get(&ctx).await else {
+                    continue;
+                };
+                if active_channel(&manager, owner.guild_id).await != Some(owner.channel_id) {
+                    continue;
+                }
+                let Some(call) = manager.get(owner.guild_id) else {
+                    continue;
+                };
+
+                // Replacing the whole input also discards any stale bytes that
+                // Songbird's decoder had already read beyond the bridge queue.
+                let reader = audio_bridge.attach();
+                let input: Input = RawAdapter::new(reader, 44_100, 2).into();
+                call.lock().await.play_only_input(input);
+            }
+        });
+    }
+
+    async fn shard_stage_update(&self, _ctx: Context, event: ShardStageUpdateEvent) {
+        let (label, activity) = match event.new {
+            ConnectionStage::Connected => ("Connected", "Discord connection restored"),
+            ConnectionStage::Disconnected => ("Offline", "Discord disconnected"),
+            _ => ("Reconnecting", "Discord reconnecting"),
+        };
+        self.reporter.set_discord(label);
+        self.reporter.event(activity);
+    }
+
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        let Interaction::Command(command) = interaction else {
+            return;
+        };
+
+        if !self
+            .config
+            .control_user_ids
+            .contains(&command.user.id.get())
+        {
+            reply(&ctx, &command, "You are not allowed to control this bot.").await;
+            return;
+        }
+
+        match command.data.name.as_str() {
+            "join" => join_command(&ctx, &command, self).await,
+            "leave" => leave_command(&ctx, &command, self).await,
+            "status" => status_command(&ctx, &command, self).await,
+            "play" => play_command(&ctx, &command, self).await,
+            _ => {}
+        }
+    }
+
+    async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
+        if new.user_id != ctx.cache.current_user().id {
+            return;
+        }
+        let Some(guild_id) = new.guild_id else {
+            return;
+        };
+
+        let mut owner = self.voice_owner.lock().await;
+        if owner.is_some_and(|active| {
+            active.guild_id == guild_id && new.channel_id != Some(active.channel_id)
+        }) {
+            if let Some(manager) = songbird::get(&ctx).await {
+                let _ = manager.remove(guild_id).await;
+            }
+            self.audio_bridge.detach();
+            *owner = None;
+            self.reporter.set_voice("Not connected");
+            self.reporter.event("Bot left its voice channel");
+            warn!(%guild_id, "Bot left or was moved from its managed voice channel");
+        }
+    }
+}
+
+async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
+    if command.defer_ephemeral(&ctx.http).await.is_err() {
+        warn!("Failed to acknowledge /join interaction");
+        return;
+    }
+
+    let Some((guild_id, channel_id)) = caller_voice_channel(ctx, command) else {
+        edit_reply(
+            ctx,
+            command,
+            "Join a voice channel first, then use `/join`.",
+        )
+        .await;
+        return;
+    };
+    let Some(manager) = songbird::get(ctx).await else {
+        edit_reply(ctx, command, "Voice support is unavailable right now.").await;
+        return;
+    };
+
+    let mut owner = handler.voice_owner.lock().await;
+    clear_stale_owner(&manager, &mut owner, &handler.audio_bridge).await;
+    if let Some(active) = *owner
+        && active
+            != (VoiceOwner {
+                guild_id,
+                channel_id,
+            })
+    {
+        edit_reply(
+            ctx,
+            command,
+            format!(
+                "I'm already serving <#{}>. Use `/leave` there first.",
+                active.channel_id
+            ),
+        )
+        .await;
+        return;
+    }
+    if let Some(active_channel) = active_channel(&manager, guild_id).await
+        && active_channel != channel_id
+    {
+        edit_reply(
+            ctx,
+            command,
+            format!("I'm already in <#{active_channel}>. Use `/leave` there first."),
+        )
+        .await;
+        return;
+    }
+
+    match manager.join(guild_id, channel_id).await {
+        Ok(call) => {
+            handler.audio_bridge.detach();
+            let reader = handler.audio_bridge.attach();
+            let input: Input = RawAdapter::new(reader, 44_100, 2).into();
+            call.lock().await.play_only_input(input);
+            *owner = Some(VoiceOwner {
+                guild_id,
+                channel_id,
+            });
+            handler.reporter.set_voice(format!("Channel {channel_id}"));
+            handler
+                .reporter
+                .event(format!("Joined voice channel {channel_id}"));
+            let status = if handler.spotify_receiver.is_connected() {
+                "Spotify is connected. Select the receiver in Spotify to start playback."
+            } else {
+                "Joined. Spotify Connect is starting; select the receiver in Spotify after it appears."
+            };
+            edit_reply(ctx, command, format!("Joined <#{channel_id}>. {status}")).await;
+        }
+        Err(err) => {
+            let _ = manager.remove(guild_id).await;
+            edit_reply(ctx, command, format!("Couldn't join voice channel: {err}")).await;
+        }
+    }
+}
+
+async fn leave_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
+    if command.defer_ephemeral(&ctx.http).await.is_err() {
+        warn!("Failed to acknowledge /leave interaction");
+        return;
+    }
+
+    let Some((guild_id, channel_id)) = caller_voice_channel(ctx, command) else {
+        edit_reply(
+            ctx,
+            command,
+            "Join the bot's voice channel before using `/leave`.",
+        )
+        .await;
+        return;
+    };
+    let Some(manager) = songbird::get(ctx).await else {
+        edit_reply(ctx, command, "Voice support is unavailable right now.").await;
+        return;
+    };
+
+    let mut owner = handler.voice_owner.lock().await;
+    clear_stale_owner(&manager, &mut owner, &handler.audio_bridge).await;
+    if *owner
+        != Some(VoiceOwner {
+            guild_id,
+            channel_id,
+        })
+    {
+        edit_reply(
+            ctx,
+            command,
+            "Use `/leave` from the voice channel currently served by the bot.",
+        )
+        .await;
+        return;
+    }
+
+    match manager.remove(guild_id).await {
+        Ok(()) => {
+            handler.audio_bridge.detach();
+            *owner = None;
+            handler.reporter.set_voice("Not connected");
+            handler.reporter.event("Left voice channel");
+            edit_reply(ctx, command, "Stopped audio and left the voice channel.").await;
+        }
+        Err(err) => {
+            edit_reply(ctx, command, format!("Couldn't leave voice channel: {err}")).await;
+        }
+    }
+}
+
+async fn status_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
+    let Some(guild_id) = command.guild_id else {
+        reply(ctx, command, "This command only works in a server.").await;
+        return;
+    };
+    let Some(manager) = songbird::get(ctx).await else {
+        reply(ctx, command, "Voice support is unavailable right now.").await;
+        return;
+    };
+
+    let voice_status = match active_channel(&manager, guild_id).await {
+        Some(channel_id) => format!("Connected to <#{channel_id}>."),
+        None => "Not connected to a voice channel.".to_owned(),
+    };
+    let spotify_status = if handler.spotify_receiver.is_connected() {
+        "Spotify Connect is authenticated; choose the device in the Spotify app."
+    } else {
+        "Spotify Connect is waiting for the app to select/pair the receiver."
+    };
+    reply(ctx, command, format!("{voice_status} {spotify_status}")).await;
+}
+
+async fn play_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
+    if command.defer_ephemeral(&ctx.http).await.is_err() {
+        warn!("Failed to acknowledge /play interaction");
+        return;
+    }
+
+    let result = play_local_file(ctx, command, handler).await;
+    let message = match result {
+        Ok((path, channel_id)) => format!(
+            "Playing `{}` in <#{channel_id}>.",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        Err(err) => format!("Couldn't play that file: {err:#}"),
+    };
+    edit_reply(ctx, command, message).await;
+}
+
+async fn play_local_file(
+    ctx: &Context,
+    command: &CommandInteraction,
+    handler: &Handler,
+) -> Result<(PathBuf, serenity::all::ChannelId)> {
+    let (guild_id, channel_id) =
+        caller_voice_channel(ctx, command).context("join a voice channel first")?;
+    let requested_name = command
+        .data
+        .options
+        .iter()
+        .find(|option| option.name == "file")
+        .and_then(|option| option.value.as_str())
+        .context("select a file name")?;
+    let path = resolve_audio_file(requested_name)?;
+    let playable: Input = File::new(path.clone()).into();
+    let playable = playable
+        .make_playable_async(get_codec_registry(), get_probe())
+        .await
+        .context("unsupported or unreadable audio file")?;
+
+    let Some(manager) = songbird::get(ctx).await else {
+        bail!("voice support is unavailable");
+    };
+    let mut owner = handler.voice_owner.lock().await;
+    clear_stale_owner(&manager, &mut owner, &handler.audio_bridge).await;
+    if let Some(active) = *owner
+        && active
+            != (VoiceOwner {
+                guild_id,
+                channel_id,
+            })
+    {
+        bail!(
+            "the bot is already serving <#{}>; join that channel first",
+            active.channel_id
+        );
+    }
+    if let Some(active_channel) = active_channel(&manager, guild_id).await
+        && active_channel != channel_id
+    {
+        bail!("the bot is already in <#{active_channel}>; join that channel first");
+    }
+
+    let call = match manager.join(guild_id, channel_id).await {
+        Ok(call) => call,
+        Err(err) => {
+            let _ = manager.remove(guild_id).await;
+            return Err(err).context("could not connect to your voice channel");
+        }
+    };
+    handler.audio_bridge.detach();
+    call.lock().await.play_only_input(playable);
+    *owner = Some(VoiceOwner {
+        guild_id,
+        channel_id,
+    });
+    handler.reporter.set_voice(format!("Channel {channel_id}"));
+    handler
+        .reporter
+        .event(format!("Playing local audio in channel {channel_id}"));
+    Ok((path, channel_id))
+}
+
+async fn clear_stale_owner(
+    manager: &songbird::Songbird,
+    owner: &mut Option<VoiceOwner>,
+    audio_bridge: &AudioBridge,
+) {
+    let Some(active) = *owner else {
+        return;
+    };
+    if active_channel(manager, active.guild_id).await != Some(active.channel_id) {
+        let _ = manager.remove(active.guild_id).await;
+        audio_bridge.detach();
+        *owner = None;
+    }
+}
+
+async fn active_channel(
+    manager: &songbird::Songbird,
+    guild_id: serenity::all::GuildId,
+) -> Option<serenity::all::ChannelId> {
+    let call = manager.get(guild_id)?;
+    call.lock()
+        .await
+        .current_channel()
+        .map(|channel_id| serenity::all::ChannelId::new(channel_id.0.get()))
+}
+
+fn resolve_audio_file(file_name: &str) -> Result<PathBuf> {
+    let requested = Path::new(file_name);
+    if requested.components().count() != 1 || requested.file_name().is_none() {
+        bail!("provide a file name only, not a path");
+    }
+
+    let extension = requested
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(
+        extension.as_str(),
+        "aac" | "flac" | "m4a" | "mp3" | "ogg" | "wav"
+    ) {
+        bail!("supported file types are AAC, FLAC, M4A, MP3, OGG, and WAV");
+    }
+
+    let path = Path::new("music").join(requested);
+    let metadata =
+        std::fs::symlink_metadata(&path).context("file not found in the music folder")?;
+    if !metadata.file_type().is_file() {
+        bail!("the selected item is not a regular file");
+    }
+    Ok(path)
+}
+
+fn caller_voice_channel(
+    ctx: &Context,
+    command: &CommandInteraction,
+) -> Option<(serenity::all::GuildId, serenity::all::ChannelId)> {
+    let guild_id = command.guild_id?;
+    let channel_id = ctx
+        .cache
+        .guild(guild_id)?
+        .voice_states
+        .get(&command.user.id)?
+        .channel_id?;
+    Some((guild_id, channel_id))
+}
+
+async fn reply(ctx: &Context, command: &CommandInteraction, content: impl Into<String>) {
+    if let Err(err) = command
+        .create_response(
+            &ctx.http,
+            CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content(content)
+                    .ephemeral(true),
+            ),
+        )
+        .await
+    {
+        warn!(%err, "Failed to send slash-command response");
+    }
+}
+
+async fn edit_reply(ctx: &Context, command: &CommandInteraction, content: impl Into<String>) {
+    if let Err(err) = command
+        .edit_response(&ctx.http, EditInteractionResponse::new().content(content))
+        .await
+    {
+        warn!(%err, "Failed to update slash-command response");
+    }
+}

@@ -23,7 +23,15 @@ A Windows-compatible Discord voice bot written in Rust. It advertises an unoffic
    cargo run --release
    ```
 
-The bot process must stay running while in use. Keep its Discord bot token private; do not commit `.env` or share the token.
+The small desktop control panel opens by default. Select **Start bot** to connect Discord and advertise the Spotify receiver; use **Stop bot** to shut both services down cleanly. The panel shows connection status and reads settings from `.env` without displaying secrets. Keep the Discord bot token private; do not commit `.env` or share the token.
+
+To run without the desktop panel (for example, on a server), use:
+
+```powershell
+cargo run --release -- --headless
+```
+
+Press Ctrl+C to stop headless mode.
 
 ## Spotify playback
 

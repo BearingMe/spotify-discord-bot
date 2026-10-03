@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     path::PathBuf,
     sync::{
         Arc,
@@ -16,6 +17,7 @@ use librespot_playback::{
     mixer::{self, MixerConfig},
     player::{Player, PlayerEvent},
 };
+use tokio::sync::watch;
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -50,7 +52,12 @@ impl SpotifyReceiver {
     /// Advertise a Spotify Connect device and start a player when the Spotify
     /// app transfers credentials to it. On first use, select the named device
     /// in Spotify while the phone and bot are on the same LAN.
-    pub async fn start(&self) -> Result<()> {
+    pub async fn start(&self, shutdown: &mut watch::Receiver<bool>) -> Result<()> {
+        self.connected.store(false, Ordering::Relaxed);
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+
         let app_data = std::env::var_os("APPDATA").map(PathBuf::from).context(
             "APPDATA is unavailable; the Spotify receiver requires a Windows user profile",
         )?;
@@ -78,16 +85,23 @@ impl SpotifyReceiver {
         let mut active_task: Option<JoinHandle<()>> = None;
 
         if let Some(credentials) = load_saved_credentials() {
-            match start_spirc(
-                credentials,
-                session_config.clone(),
-                cache.clone(),
-                self.audio_bridge.clone(),
-                self.seek_sender.clone(),
-                self.device_name.clone(),
+            let mut startup_shutdown = shutdown.clone();
+            let started = start_spirc_or_shutdown(
+                start_spirc(
+                    credentials,
+                    session_config.clone(),
+                    cache.clone(),
+                    self.audio_bridge.clone(),
+                    self.seek_sender.clone(),
+                    self.device_name.clone(),
+                ),
+                &mut startup_shutdown,
             )
-            .await
-            {
+            .await;
+            let Some(started) = started else {
+                return Ok(());
+            };
+            match started {
                 Ok((spirc, task)) => {
                     self.connected.store(true, Ordering::Relaxed);
                     active_spirc = Some(spirc);
@@ -126,16 +140,23 @@ impl SpotifyReceiver {
                         let _ = task.await;
                     }
 
-                    match start_spirc(
-                        credentials.clone(),
-                        session_config.clone(),
-                        cache.clone(),
-                        self.audio_bridge.clone(),
-                        self.seek_sender.clone(),
-                        self.device_name.clone(),
+                    let mut startup_shutdown = shutdown.clone();
+                    let started = start_spirc_or_shutdown(
+                        start_spirc(
+                            credentials.clone(),
+                            session_config.clone(),
+                            cache.clone(),
+                            self.audio_bridge.clone(),
+                            self.seek_sender.clone(),
+                            self.device_name.clone(),
+                        ),
+                        &mut startup_shutdown,
                     )
-                    .await
-                    {
+                    .await;
+                    let Some(started) = started else {
+                        return Ok(());
+                    };
+                    match started {
                         Ok((spirc, task)) => {
                             store_credentials(&credentials);
                             self.connected.store(true, Ordering::Relaxed);
@@ -159,6 +180,41 @@ impl SpotifyReceiver {
                     } else {
                         warn!("Spotify Connect player task stopped; waiting for another device transfer");
                     }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        self.connected.store(false, Ordering::Relaxed);
+                        self.audio_bridge.flush();
+                        if let Some(spirc) = active_spirc.take() {
+                            if let Err(err) = spirc.shutdown() {
+                                warn!(%err, "Could not cleanly stop the Spotify session");
+                            }
+                        }
+                        if let Some(task) = active_task.take() {
+                            let _ = task.await;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn start_spirc_or_shutdown<T>(
+    startup: impl Future<Output = T>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<T> {
+    tokio::pin!(startup);
+    loop {
+        if *shutdown.borrow() {
+            return None;
+        }
+        tokio::select! {
+            result = &mut startup => return Some(result),
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return None;
                 }
             }
         }
