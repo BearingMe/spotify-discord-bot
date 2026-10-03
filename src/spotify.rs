@@ -22,10 +22,7 @@ use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{
-    audio_bridge::{AudioBridge, SpotifySink},
-    bot::StatusReporter,
-};
+use crate::{bot::StatusReporter, libs::audio::AudioBridge, spotify_sink::SpotifySink};
 
 pub struct SpotifyReceiver {
     device_name: String,

@@ -4,7 +4,9 @@ use std::{
     time::Duration,
 };
 
-use crate::{audio_bridge::AudioBridge, config::Config, spotify::SpotifyReceiver};
+use crate::{
+    config::Config, discord_audio::pcm_input, libs::audio::AudioBridge, spotify::SpotifyReceiver,
+};
 use anyhow::{Context as _, Result, bail};
 use serenity::{
     all::{
@@ -17,10 +19,7 @@ use serenity::{
     model::gateway::GatewayIntents,
     prelude::{Client, Context, EventHandler},
 };
-use songbird::{
-    SerenityInit,
-    input::{Input, RawAdapter},
-};
+use songbird::SerenityInit;
 use tokio::sync::{Mutex, watch};
 use tracing::{error, info, warn};
 
@@ -288,7 +287,7 @@ impl EventHandler for Handler {
                 // Replacing the whole input also discards any stale bytes that
                 // Songbird's decoder had already read beyond the bridge queue.
                 let reader = audio_bridge.attach();
-                let input: Input = RawAdapter::new(reader, 44_100, 2).into();
+                let input = pcm_input(reader);
                 call.lock().await.play_only_input(input);
             }
         });
@@ -463,7 +462,7 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
         Ok(call) => {
             handler.audio_bridge.detach();
             let reader = handler.audio_bridge.attach();
-            let input: Input = RawAdapter::new(reader, 44_100, 2).into();
+            let input = pcm_input(reader);
             call.lock().await.play_only_input(input);
             *handler.voice_owner.lock().await = Some(VoiceOwner {
                 guild_id,

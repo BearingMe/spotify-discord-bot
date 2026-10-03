@@ -1,7 +1,9 @@
-mod audio_bridge;
 mod bot;
 mod config;
+mod discord_audio;
+mod libs;
 mod spotify;
+mod spotify_sink;
 mod ui;
 
 use anyhow::{Context as _, Result};
