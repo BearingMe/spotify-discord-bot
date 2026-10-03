@@ -39,6 +39,7 @@ struct Handler {
     audio_bridge: Arc<AudioBridge>,
     spotify_receiver: Arc<SpotifyReceiver>,
     voice_owner: Arc<Mutex<Option<VoiceOwner>>>,
+    voice_operation: Arc<Mutex<()>>,
     spotify_seek_receiver: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
     reporter: StatusReporter,
 }
@@ -142,6 +143,7 @@ pub async fn run(
         config.spotify_device_name.clone(),
         audio_bridge.clone(),
         spotify_seek_sender,
+        reporter.clone(),
     ));
 
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
@@ -151,6 +153,7 @@ pub async fn run(
             audio_bridge,
             spotify_receiver: spotify_receiver.clone(),
             voice_owner: Arc::new(Mutex::new(None)),
+            voice_operation: Arc::new(Mutex::new(())),
             spotify_seek_receiver: Mutex::new(Some(spotify_seek_receiver)),
             reporter: reporter.clone(),
         })
@@ -281,8 +284,7 @@ impl EventHandler for Handler {
                 // Coalesce rapid seek/scrub events into one source replacement.
                 while seek_receiver.try_recv().is_ok() {}
 
-                let owner_guard = voice_owner.lock().await;
-                let Some(owner) = *owner_guard else {
+                let Some(owner) = *voice_owner.lock().await else {
                     continue;
                 };
                 if !audio_bridge.is_attached() {
@@ -349,19 +351,53 @@ impl EventHandler for Handler {
             return;
         };
 
-        let mut owner = self.voice_owner.lock().await;
-        if owner.is_some_and(|active| {
-            active.guild_id == guild_id && new.channel_id != Some(active.channel_id)
-        }) {
-            if let Some(manager) = songbird::get(&ctx).await {
-                let _ = manager.remove(guild_id).await;
+        info!(guild_id = %guild_id, channel_id = ?new.channel_id, "Discord bot voice-state update received");
+        self.reporter.event(match new.channel_id {
+            Some(channel_id) => format!("Discord placed bot in channel {channel_id}"),
+            None => "Discord reports bot left voice".to_owned(),
+        });
+
+        let cleared_owner = {
+            let mut owner = self.voice_owner.lock().await;
+            if owner.is_some_and(|active| {
+                active.guild_id == guild_id && new.channel_id != Some(active.channel_id)
+            }) {
+                let previous = *owner;
+                *owner = None;
+                previous
+            } else {
+                None
             }
+        };
+
+        if let Some(previous) = cleared_owner {
             self.audio_bridge.detach();
-            *owner = None;
             self.reporter.set_voice("Not connected");
             self.reporter.event("Bot left its voice channel");
-            warn!(%guild_id, "Bot left or was moved from its managed voice channel");
+            warn!(%guild_id, old_channel_id = %previous.channel_id, new_channel_id = ?new.channel_id, "Bot left or was moved from its managed voice channel");
+
+            if let Some(manager) = songbird::get(&ctx).await {
+                let voice_operation = self.voice_operation.clone();
+                tokio::spawn(async move {
+                    let _operation = voice_operation.lock().await;
+                    if manager.get(guild_id).is_some()
+                        && let Err(err) = manager.remove(guild_id).await
+                    {
+                        warn!(%err, %guild_id, "Failed to clean up the old Discord voice connection");
+                    }
+                });
+            }
         }
+    }
+
+    async fn voice_server_update(
+        &self,
+        _ctx: Context,
+        event: serenity::all::VoiceServerUpdateEvent,
+    ) {
+        // Never log the voice token or endpoint; only record whether Discord supplied them.
+        info!(guild_id = ?event.guild_id, endpoint_received = event.endpoint.is_some(), "Discord voice-server update received");
+        self.reporter.event("Discord voice-server update received");
     }
 }
 
@@ -371,59 +407,71 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
         return;
     }
 
-    let Some((guild_id, channel_id)) = caller_voice_channel(ctx, command) else {
-        edit_reply(
-            ctx,
-            command,
-            "Join a voice channel first, then use `/join`.",
-        )
-        .await;
-        return;
+    let (guild_id, channel_id) = match caller_voice_channel(ctx, command) {
+        Ok(channel) => channel,
+        Err(reason) => {
+            warn!(guild_id = ?command.guild_id, user_id = %command.user.id, %reason, "Could not resolve /join caller's voice channel");
+            handler
+                .reporter
+                .event(format!("/join could not read caller voice state: {reason}"));
+            edit_reply(
+                ctx,
+                command,
+                "I can't see your voice-channel state yet. Rejoin the channel and try `/join` again.",
+            )
+            .await;
+            return;
+        }
     };
     let Some(manager) = songbird::get(ctx).await else {
         edit_reply(ctx, command, "Voice support is unavailable right now.").await;
         return;
     };
 
-    let mut owner = handler.voice_owner.lock().await;
-    clear_stale_owner(&manager, &mut owner, &handler.audio_bridge).await;
-    if let Some(active) = *owner
-        && active
-            != (VoiceOwner {
-                guild_id,
-                channel_id,
-            })
-    {
-        edit_reply(
-            ctx,
-            command,
-            format!(
+    // Serialize voice commands separately from owner state. Do not hold the
+    // owner mutex during Songbird's network handshake or HTTP interaction reply.
+    let _operation = handler.voice_operation.lock().await;
+    clear_stale_owner(&manager, &handler.voice_owner, &handler.audio_bridge).await;
+    let conflict = {
+        let active = *handler.voice_owner.lock().await;
+        if let Some(active) = active
+            && active
+                != (VoiceOwner {
+                    guild_id,
+                    channel_id,
+                })
+        {
+            Some(format!(
                 "I'm already serving <#{}>. Use `/leave` there first.",
                 active.channel_id
-            ),
-        )
-        .await;
-        return;
-    }
-    if let Some(active_channel) = active_channel(&manager, guild_id).await
-        && active_channel != channel_id
-    {
-        edit_reply(
-            ctx,
-            command,
-            format!("I'm already in <#{active_channel}>. Use `/leave` there first."),
-        )
-        .await;
+            ))
+        } else if let Some(active_channel) = active_channel(&manager, guild_id).await
+            && active_channel != channel_id
+        {
+            Some(format!(
+                "I'm already in <#{active_channel}>. Use `/leave` there first."
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some(message) = conflict {
+        drop(_operation);
+        edit_reply(ctx, command, message).await;
         return;
     }
 
+    info!(%guild_id, caller_id = %command.user.id, %channel_id, "Requesting Discord voice connection");
+    handler.reporter.event(format!(
+        "Requesting Discord voice join for channel {channel_id}"
+    ));
     match manager.join(guild_id, channel_id).await {
         Ok(call) => {
             handler.audio_bridge.detach();
             let reader = handler.audio_bridge.attach();
             let input: Input = RawAdapter::new(reader, 44_100, 2).into();
             call.lock().await.play_only_input(input);
-            *owner = Some(VoiceOwner {
+            *handler.voice_owner.lock().await = Some(VoiceOwner {
                 guild_id,
                 channel_id,
             });
@@ -431,15 +479,24 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
             handler
                 .reporter
                 .event(format!("Joined voice channel {channel_id}"));
+            info!(%guild_id, %channel_id, "Connected to Discord voice channel");
             let status = if handler.spotify_receiver.is_connected() {
                 "Spotify is connected. Select the receiver in Spotify to start playback."
             } else {
                 "Joined. Spotify Connect is starting; select the receiver in Spotify after it appears."
             };
+            drop(_operation);
             edit_reply(ctx, command, format!("Joined <#{channel_id}>. {status}")).await;
         }
         Err(err) => {
-            let _ = manager.remove(guild_id).await;
+            warn!(%err, %guild_id, %channel_id, "Discord voice connection failed");
+            handler
+                .reporter
+                .event(format!("Discord voice join failed: {err}"));
+            if let Err(cleanup_err) = manager.remove(guild_id).await {
+                warn!(%cleanup_err, %guild_id, "Failed to clean up after Discord voice connection failure");
+            }
+            drop(_operation);
             edit_reply(ctx, command, format!("Couldn't join voice channel: {err}")).await;
         }
     }
@@ -451,28 +508,33 @@ async fn leave_command(ctx: &Context, command: &CommandInteraction, handler: &Ha
         return;
     }
 
-    let Some((guild_id, channel_id)) = caller_voice_channel(ctx, command) else {
-        edit_reply(
-            ctx,
-            command,
-            "Join the bot's voice channel before using `/leave`.",
-        )
-        .await;
-        return;
+    let (guild_id, channel_id) = match caller_voice_channel(ctx, command) {
+        Ok(channel) => channel,
+        Err(reason) => {
+            warn!(guild_id = ?command.guild_id, user_id = %command.user.id, %reason, "Could not resolve /leave caller's voice channel");
+            edit_reply(
+                ctx,
+                command,
+                "Join the bot's voice channel before using `/leave`.",
+            )
+            .await;
+            return;
+        }
     };
     let Some(manager) = songbird::get(ctx).await else {
         edit_reply(ctx, command, "Voice support is unavailable right now.").await;
         return;
     };
 
-    let mut owner = handler.voice_owner.lock().await;
-    clear_stale_owner(&manager, &mut owner, &handler.audio_bridge).await;
-    if *owner
-        != Some(VoiceOwner {
+    let _operation = handler.voice_operation.lock().await;
+    clear_stale_owner(&manager, &handler.voice_owner, &handler.audio_bridge).await;
+    let owns_channel = *handler.voice_owner.lock().await
+        == Some(VoiceOwner {
             guild_id,
             channel_id,
-        })
-    {
+        });
+    if !owns_channel {
+        drop(_operation);
         edit_reply(
             ctx,
             command,
@@ -485,12 +547,28 @@ async fn leave_command(ctx: &Context, command: &CommandInteraction, handler: &Ha
     match manager.remove(guild_id).await {
         Ok(()) => {
             handler.audio_bridge.detach();
-            *owner = None;
+            {
+                let mut owner = handler.voice_owner.lock().await;
+                if *owner
+                    == Some(VoiceOwner {
+                        guild_id,
+                        channel_id,
+                    })
+                {
+                    *owner = None;
+                }
+            }
             handler.reporter.set_voice("Not connected");
             handler.reporter.event("Left voice channel");
+            drop(_operation);
             edit_reply(ctx, command, "Stopped audio and left the voice channel.").await;
         }
         Err(err) => {
+            warn!(%err, %guild_id, %channel_id, "Discord voice leave failed");
+            handler
+                .reporter
+                .event(format!("Discord voice leave failed: {err}"));
+            drop(_operation);
             edit_reply(ctx, command, format!("Couldn't leave voice channel: {err}")).await;
         }
     }
@@ -540,8 +618,9 @@ async fn play_local_file(
     command: &CommandInteraction,
     handler: &Handler,
 ) -> Result<(PathBuf, serenity::all::ChannelId)> {
-    let (guild_id, channel_id) =
-        caller_voice_channel(ctx, command).context("join a voice channel first")?;
+    let (guild_id, channel_id) = caller_voice_channel(ctx, command)
+        .map_err(anyhow::Error::msg)
+        .context("join a voice channel first")?;
     let requested_name = command
         .data
         .options
@@ -559,36 +638,52 @@ async fn play_local_file(
     let Some(manager) = songbird::get(ctx).await else {
         bail!("voice support is unavailable");
     };
-    let mut owner = handler.voice_owner.lock().await;
-    clear_stale_owner(&manager, &mut owner, &handler.audio_bridge).await;
-    if let Some(active) = *owner
-        && active
-            != (VoiceOwner {
-                guild_id,
-                channel_id,
-            })
-    {
-        bail!(
-            "the bot is already serving <#{}>; join that channel first",
-            active.channel_id
-        );
-    }
-    if let Some(active_channel) = active_channel(&manager, guild_id).await
-        && active_channel != channel_id
-    {
-        bail!("the bot is already in <#{active_channel}>; join that channel first");
+    let _operation = handler.voice_operation.lock().await;
+    clear_stale_owner(&manager, &handler.voice_owner, &handler.audio_bridge).await;
+    let conflict = {
+        let active = *handler.voice_owner.lock().await;
+        if let Some(active) = active
+            && active
+                != (VoiceOwner {
+                    guild_id,
+                    channel_id,
+                })
+        {
+            Some(format!(
+                "the bot is already serving <#{}>; join that channel first",
+                active.channel_id
+            ))
+        } else if let Some(active_channel) = active_channel(&manager, guild_id).await
+            && active_channel != channel_id
+        {
+            Some(format!(
+                "the bot is already in <#{active_channel}>; join that channel first"
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some(message) = conflict {
+        bail!("{message}");
     }
 
+    info!(%guild_id, caller_id = %command.user.id, %channel_id, "Requesting Discord voice connection for local playback");
     let call = match manager.join(guild_id, channel_id).await {
         Ok(call) => call,
         Err(err) => {
-            let _ = manager.remove(guild_id).await;
+            warn!(%err, %guild_id, %channel_id, "Discord voice connection for local playback failed");
+            handler
+                .reporter
+                .event(format!("Local playback voice join failed: {err}"));
+            if let Err(cleanup_err) = manager.remove(guild_id).await {
+                warn!(%cleanup_err, %guild_id, "Failed to clean up after Discord voice connection failure");
+            }
             return Err(err).context("could not connect to your voice channel");
         }
     };
     handler.audio_bridge.detach();
     call.lock().await.play_only_input(playable);
-    *owner = Some(VoiceOwner {
+    *handler.voice_owner.lock().await = Some(VoiceOwner {
         guild_id,
         channel_id,
     });
@@ -601,16 +696,23 @@ async fn play_local_file(
 
 async fn clear_stale_owner(
     manager: &songbird::Songbird,
-    owner: &mut Option<VoiceOwner>,
+    owner: &Mutex<Option<VoiceOwner>>,
     audio_bridge: &AudioBridge,
 ) {
-    let Some(active) = *owner else {
+    let Some(active) = *owner.lock().await else {
         return;
     };
     if active_channel(manager, active.guild_id).await != Some(active.channel_id) {
-        let _ = manager.remove(active.guild_id).await;
-        audio_bridge.detach();
-        *owner = None;
+        if manager.get(active.guild_id).is_some()
+            && let Err(err) = manager.remove(active.guild_id).await
+        {
+            warn!(%err, guild_id = %active.guild_id, "Failed to remove stale Discord voice connection");
+        }
+        let mut owner = owner.lock().await;
+        if *owner == Some(active) {
+            audio_bridge.detach();
+            *owner = None;
+        }
     }
 }
 
@@ -655,15 +757,20 @@ fn resolve_audio_file(file_name: &str) -> Result<PathBuf> {
 fn caller_voice_channel(
     ctx: &Context,
     command: &CommandInteraction,
-) -> Option<(serenity::all::GuildId, serenity::all::ChannelId)> {
-    let guild_id = command.guild_id?;
-    let channel_id = ctx
+) -> Result<(serenity::all::GuildId, serenity::all::ChannelId), &'static str> {
+    let guild_id = command.guild_id.ok_or("interaction is not in a server")?;
+    let guild = ctx
         .cache
-        .guild(guild_id)?
+        .guild(guild_id)
+        .ok_or("server is not in the guild cache")?;
+    let voice_state = guild
         .voice_states
-        .get(&command.user.id)?
-        .channel_id?;
-    Some((guild_id, channel_id))
+        .get(&command.user.id)
+        .ok_or("user voice state is not in the guild cache")?;
+    let channel_id = voice_state
+        .channel_id
+        .ok_or("user is not connected to a voice channel")?;
+    Ok((guild_id, channel_id))
 }
 
 async fn reply(ctx: &Context, command: &CommandInteraction, content: impl Into<String>) {

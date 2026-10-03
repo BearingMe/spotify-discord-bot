@@ -22,13 +22,17 @@ use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::audio_bridge::{AudioBridge, SpotifySink};
+use crate::{
+    audio_bridge::{AudioBridge, SpotifySink},
+    bot::StatusReporter,
+};
 
 pub struct SpotifyReceiver {
     device_name: String,
     audio_bridge: Arc<AudioBridge>,
     seek_sender: UnboundedSender<()>,
     connected: Arc<AtomicBool>,
+    reporter: StatusReporter,
 }
 
 impl SpotifyReceiver {
@@ -36,12 +40,14 @@ impl SpotifyReceiver {
         device_name: String,
         audio_bridge: Arc<AudioBridge>,
         seek_sender: UnboundedSender<()>,
+        reporter: StatusReporter,
     ) -> Self {
         Self {
             device_name,
             audio_bridge,
             seek_sender,
             connected: Arc::new(AtomicBool::new(false)),
+            reporter,
         }
     }
 
@@ -94,6 +100,7 @@ impl SpotifyReceiver {
                     self.audio_bridge.clone(),
                     self.seek_sender.clone(),
                     self.device_name.clone(),
+                    self.reporter.clone(),
                 ),
                 &mut startup_shutdown,
             )
@@ -149,6 +156,7 @@ impl SpotifyReceiver {
                             self.audio_bridge.clone(),
                             self.seek_sender.clone(),
                             self.device_name.clone(),
+                            self.reporter.clone(),
                         ),
                         &mut startup_shutdown,
                     )
@@ -278,6 +286,7 @@ async fn start_spirc(
     audio_bridge: Arc<AudioBridge>,
     seek_sender: UnboundedSender<()>,
     device_name: String,
+    reporter: StatusReporter,
 ) -> Result<(
     Spirc,
     impl std::future::Future<Output = ()> + Send + 'static,
@@ -294,14 +303,20 @@ async fn start_spirc(
     );
     let mut player_events = player.get_player_event_channel();
     let seek_bridge = audio_bridge.clone();
+    let event_reporter = reporter;
     tokio::spawn(async move {
         while let Some(event) = player_events.recv().await {
-            if matches!(event, PlayerEvent::Seeked { .. }) {
+            if let PlayerEvent::Seeked { position_ms, .. } = &event {
                 // Clear queued bridge PCM immediately. The notification also
                 // tells the Discord handler to replace Songbird's reader, which
                 // discards any audio already read ahead by its decoder.
                 seek_bridge.flush();
                 let _ = seek_sender.send(());
+                info!(position_ms, "Spotify playback seeked");
+            }
+            if let Some(activity) = playback_event_activity(&event) {
+                info!(%activity, "Spotify playback event");
+                event_reporter.event(activity);
             }
         }
     });
@@ -313,6 +328,30 @@ async fn start_spirc(
     Spirc::new(connect_config, session, credentials, player, mixer)
         .await
         .context("Spotify authentication or Connect initialization failed")
+}
+
+fn playback_event_activity(event: &PlayerEvent) -> Option<String> {
+    match event {
+        PlayerEvent::Loading { position_ms, .. } => {
+            Some(format!("Spotify loading from {}s", position_ms / 1000))
+        }
+        PlayerEvent::Playing { position_ms, .. } => {
+            Some(format!("Spotify playing from {}s", position_ms / 1000))
+        }
+        PlayerEvent::Paused { position_ms, .. } => {
+            Some(format!("Spotify paused at {}s", position_ms / 1000))
+        }
+        PlayerEvent::Stopped { .. } => Some("Spotify playback stopped".to_owned()),
+        PlayerEvent::EndOfTrack { .. } => Some("Spotify reached end of track".to_owned()),
+        PlayerEvent::Unavailable { .. } => Some("Spotify track is unavailable".to_owned()),
+        PlayerEvent::TrackChanged { audio_item } => Some(format!(
+            "Spotify track: {} ({}:{:02})",
+            audio_item.name,
+            audio_item.duration_ms / 60_000,
+            (audio_item.duration_ms / 1000) % 60
+        )),
+        _ => None,
+    }
 }
 
 async fn wait_for_task(
@@ -338,5 +377,41 @@ fn load_or_create_device_id(data_dir: &std::path::Path) -> Result<String> {
             Ok(device_id)
         }
         Err(err) => Err(err).context("could not read Spotify device ID"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local_uri() -> librespot_core::SpotifyUri {
+        librespot_core::SpotifyUri::Local {
+            artist: "artist".to_owned(),
+            album_title: "album".to_owned(),
+            track_title: "track".to_owned(),
+            duration: std::time::Duration::from_secs(180),
+        }
+    }
+
+    #[test]
+    fn playback_activity_reports_position_and_track_end() {
+        let playing = PlayerEvent::Playing {
+            play_request_id: 1,
+            track_id: local_uri(),
+            position_ms: 65_000,
+        };
+        let ended = PlayerEvent::EndOfTrack {
+            play_request_id: 1,
+            track_id: local_uri(),
+        };
+
+        assert_eq!(
+            playback_event_activity(&playing).as_deref(),
+            Some("Spotify playing from 65s")
+        );
+        assert_eq!(
+            playback_event_activity(&ended).as_deref(),
+            Some("Spotify reached end of track")
+        );
     }
 }
