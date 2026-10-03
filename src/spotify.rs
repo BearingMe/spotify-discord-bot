@@ -131,10 +131,10 @@ impl SpotifyReceiver {
 
                     self.connected.store(false, Ordering::Relaxed);
                     self.audio_bridge.flush();
-                    if let Some(spirc) = active_spirc.take() {
-                        if let Err(err) = spirc.shutdown() {
-                            warn!(%err, "Could not cleanly stop the previous Spotify session");
-                        }
+                    if let Some(spirc) = active_spirc.take()
+                        && let Err(err) = spirc.shutdown()
+                    {
+                        warn!(%err, "Could not cleanly stop the previous Spotify session");
                     }
                     if let Some(task) = active_task.take() {
                         let _ = task.await;
@@ -185,10 +185,10 @@ impl SpotifyReceiver {
                     if changed.is_err() || *shutdown.borrow_and_update() {
                         self.connected.store(false, Ordering::Relaxed);
                         self.audio_bridge.flush();
-                        if let Some(spirc) = active_spirc.take() {
-                            if let Err(err) = spirc.shutdown() {
-                                warn!(%err, "Could not cleanly stop the Spotify session");
-                            }
+                        if let Some(spirc) = active_spirc.take()
+                            && let Err(err) = spirc.shutdown()
+                        {
+                            warn!(%err, "Could not cleanly stop the Spotify session");
                         }
                         if let Some(task) = active_task.take() {
                             let _ = task.await;
