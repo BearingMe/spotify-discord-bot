@@ -344,6 +344,14 @@ fn playback_event_activity(event: &PlayerEvent) -> Option<String> {
         PlayerEvent::Stopped { .. } => Some("Spotify playback stopped".to_owned()),
         PlayerEvent::EndOfTrack { .. } => Some("Spotify reached end of track".to_owned()),
         PlayerEvent::Unavailable { .. } => Some("Spotify track is unavailable".to_owned()),
+        PlayerEvent::SessionConnected { .. } => Some("Spotify remote session connected".to_owned()),
+        PlayerEvent::SessionDisconnected { .. } => {
+            Some("Spotify remote session disconnected".to_owned())
+        }
+        PlayerEvent::AutoPlayChanged { auto_play } => Some(format!(
+            "Spotify autoplay {}",
+            if *auto_play { "enabled" } else { "disabled" }
+        )),
         PlayerEvent::TrackChanged { audio_item } => Some(format!(
             "Spotify track: {} ({}:{:02})",
             audio_item.name,

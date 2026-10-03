@@ -11,7 +11,7 @@ use serenity::{
     all::{
         Command, CommandInteraction, CommandOptionType, CreateCommand, CreateCommandOption,
         CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse,
-        Interaction, Ready, VoiceState,
+        Interaction, Permissions, Ready, VoiceState,
     },
     async_trait,
     gateway::{ConnectionStage, ShardStageUpdateEvent},
@@ -427,6 +427,17 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
         edit_reply(ctx, command, "Voice support is unavailable right now.").await;
         return;
     };
+    let can_speak =
+        match preflight_voice_channel(ctx, guild_id, channel_id, &handler.reporter).await {
+            Ok(can_speak) => can_speak,
+            Err(err) => {
+                handler
+                    .reporter
+                    .event(format!("Voice preflight denied join: {err}"));
+                edit_reply(ctx, command, format!("I can't join that channel: {err:#}")).await;
+                return;
+            }
+        };
 
     // Serialize voice commands separately from owner state. Do not hold the
     // owner mutex during Songbird's network handshake or HTTP interaction reply.
@@ -480,7 +491,9 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
                 .reporter
                 .event(format!("Joined voice channel {channel_id}"));
             info!(%guild_id, %channel_id, "Connected to Discord voice channel");
-            let status = if handler.spotify_receiver.is_connected() {
+            let status = if can_speak == Some(false) {
+                "I joined, but I don't have Speak permission, so audio will be silent."
+            } else if handler.spotify_receiver.is_connected() {
                 "Spotify is connected. Select the receiver in Spotify to start playback."
             } else {
                 "Joined. Spotify Connect is starting; select the receiver in Spotify after it appears."
@@ -489,10 +502,16 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
             edit_reply(ctx, command, format!("Joined <#{channel_id}>. {status}")).await;
         }
         Err(err) => {
-            warn!(%err, %guild_id, %channel_id, "Discord voice connection failed");
+            let gateway_response_timeout = err.should_leave_server();
+            warn!(%err, %guild_id, %channel_id, gateway_response_timeout, "Discord voice connection failed");
             handler
                 .reporter
                 .event(format!("Discord voice join failed: {err}"));
+            if gateway_response_timeout {
+                handler.reporter.event(
+                    "Discord did not return both voice gateway updates; inspect permission and capacity preflight above",
+                );
+            }
             if let Err(cleanup_err) = manager.remove(guild_id).await {
                 warn!(%cleanup_err, %guild_id, "Failed to clean up after Discord voice connection failure");
             }
@@ -638,6 +657,7 @@ async fn play_local_file(
     let Some(manager) = songbird::get(ctx).await else {
         bail!("voice support is unavailable");
     };
+    preflight_voice_channel(ctx, guild_id, channel_id, &handler.reporter).await?;
     let _operation = handler.voice_operation.lock().await;
     clear_stale_owner(&manager, &handler.voice_owner, &handler.audio_bridge).await;
     let conflict = {
@@ -671,7 +691,8 @@ async fn play_local_file(
     let call = match manager.join(guild_id, channel_id).await {
         Ok(call) => call,
         Err(err) => {
-            warn!(%err, %guild_id, %channel_id, "Discord voice connection for local playback failed");
+            let gateway_response_timeout = err.should_leave_server();
+            warn!(%err, %guild_id, %channel_id, gateway_response_timeout, "Discord voice connection for local playback failed");
             handler
                 .reporter
                 .event(format!("Local playback voice join failed: {err}"));
@@ -773,6 +794,126 @@ fn caller_voice_channel(
     Ok((guild_id, channel_id))
 }
 
+async fn preflight_voice_channel(
+    ctx: &Context,
+    guild_id: serenity::all::GuildId,
+    channel_id: serenity::all::ChannelId,
+    reporter: &StatusReporter,
+) -> Result<Option<bool>> {
+    let bot_id = ctx.cache.current_user().id;
+    let member = match guild_id.member(&ctx.http, bot_id).await {
+        Ok(member) => member,
+        Err(err) => {
+            warn!(%err, %guild_id, %channel_id, "Cannot fetch bot membership to calculate voice permissions");
+            reporter.event(
+                "Could not calculate bot voice permissions; attempting the Discord join anyway",
+            );
+            return Ok(None);
+        }
+    };
+
+    let Some(guild) = ctx.cache.guild(guild_id) else {
+        warn!(%guild_id, %channel_id, "Cannot preflight voice permissions because the server is not cached");
+        reporter.event("Could not inspect voice permissions; attempting the Discord join anyway");
+        return Ok(None);
+    };
+    let Some(channel) = guild.channels.get(&channel_id) else {
+        warn!(%guild_id, %channel_id, "Cannot preflight voice permissions because the channel is not cached");
+        reporter.event(
+            "Could not inspect voice-channel permissions; attempting the Discord join anyway",
+        );
+        return Ok(None);
+    };
+    let permissions = guild.user_permissions_in(channel, &member);
+    let can_view_channel = permissions.contains(Permissions::VIEW_CHANNEL);
+    let can_connect = permissions.contains(Permissions::CONNECT);
+    let can_speak = permissions.contains(Permissions::SPEAK);
+    let can_move_members = permissions.contains(Permissions::MOVE_MEMBERS);
+    let occupants = guild
+        .voice_states
+        .values()
+        .filter(|state| state.channel_id == Some(channel_id))
+        .count();
+    let user_limit = channel.user_limit.filter(|limit| *limit > 0);
+    let bot_already_in_channel = guild
+        .voice_states
+        .get(&bot_id)
+        .is_some_and(|state| state.channel_id == Some(channel_id));
+
+    info!(
+        %guild_id,
+        %channel_id,
+        can_view_channel,
+        can_connect,
+        can_speak,
+        occupants,
+        user_limit = ?user_limit,
+        "Calculated bot voice-channel permissions and cached occupancy"
+    );
+
+    let missing = missing_join_permissions(can_view_channel, can_connect);
+    if !missing.is_empty() {
+        let message = format!(
+            "the bot is missing {} permission in that voice channel; ask a server admin to allow it for the bot or its role",
+            missing.join(" and ")
+        );
+        warn!(%guild_id, %channel_id, missing_permissions = ?missing, "Bot lacks required voice-channel permissions");
+        reporter.event(format!(
+            "Voice preflight: missing {}",
+            missing.join(" and ")
+        ));
+        bail!("{message}");
+    }
+
+    if !can_speak {
+        warn!(%guild_id, %channel_id, "Bot can connect but lacks Speak permission");
+        reporter.event("Bot lacks Speak permission; voice connection may be silent");
+    }
+
+    if voice_channel_is_full(
+        occupants,
+        user_limit,
+        bot_already_in_channel,
+        can_move_members,
+    ) {
+        let limit = user_limit.expect("checked above");
+        let message = format!(
+            "the voice channel appears full ({occupants}/{limit}); free a slot or grant the bot Move Members permission"
+        );
+        warn!(%guild_id, %channel_id, occupants, limit, "Voice channel appears to be at capacity");
+        reporter.event(format!(
+            "Voice preflight: channel appears full ({occupants}/{limit})"
+        ));
+        bail!("{message}");
+    }
+
+    Ok(Some(can_speak))
+}
+
+fn missing_join_permissions(can_view_channel: bool, can_connect: bool) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !can_view_channel {
+        missing.push("View Channel");
+    }
+    if !can_connect {
+        missing.push("Connect");
+    }
+    missing
+}
+
+fn voice_channel_is_full(
+    occupants: usize,
+    user_limit: Option<u32>,
+    bot_already_in_channel: bool,
+    can_move_members: bool,
+) -> bool {
+    !bot_already_in_channel
+        && !can_move_members
+        && user_limit
+            .filter(|limit| *limit > 0)
+            .is_some_and(|limit| occupants >= limit as usize)
+}
+
 async fn reply(ctx: &Context, command: &CommandInteraction, content: impl Into<String>) {
     if let Err(err) = command
         .create_response(
@@ -795,5 +936,31 @@ async fn edit_reply(ctx: &Context, command: &CommandInteraction, content: impl I
         .await
     {
         warn!(%err, "Failed to update slash-command response");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_preflight_reports_required_permissions() {
+        assert!(missing_join_permissions(true, true).is_empty());
+        assert_eq!(missing_join_permissions(false, true), ["View Channel"]);
+        assert_eq!(missing_join_permissions(true, false), ["Connect"]);
+        assert_eq!(
+            missing_join_permissions(false, false),
+            ["View Channel", "Connect"]
+        );
+    }
+
+    #[test]
+    fn capacity_preflight_accounts_for_existing_bot_and_move_permission() {
+        assert!(voice_channel_is_full(5, Some(5), false, false));
+        assert!(!voice_channel_is_full(4, Some(5), false, false));
+        assert!(!voice_channel_is_full(5, Some(5), true, false));
+        assert!(!voice_channel_is_full(5, Some(5), false, true));
+        assert!(!voice_channel_is_full(50, Some(0), false, false));
+        assert!(!voice_channel_is_full(50, None, false, false));
     }
 }
