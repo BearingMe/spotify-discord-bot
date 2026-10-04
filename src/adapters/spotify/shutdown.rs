@@ -3,7 +3,7 @@ use std::future::Future;
 use tokio::{sync::watch, task::JoinHandle};
 
 /// Poll a future until it completes or a shutdown signal is received.
-pub async fn future_or_shutdown<T>(
+pub(super) async fn future_or_shutdown<T>(
     future: impl Future<Output = T>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Option<T> {
@@ -24,7 +24,7 @@ pub async fn future_or_shutdown<T>(
 }
 
 /// Await the task when present, or remain pending when no task is active.
-pub async fn wait_for_optional_task(
+pub(super) async fn wait_for_optional_task(
     task: &mut Option<JoinHandle<()>>,
 ) -> std::result::Result<(), tokio::task::JoinError> {
     match task.as_mut() {

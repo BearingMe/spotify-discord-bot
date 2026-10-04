@@ -8,12 +8,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-#[cfg(not(windows))]
-use anyhow::bail;
 use anyhow::{Context as _, Result};
 use fs2::FileExt;
-#[cfg(not(windows))]
-use std::path::Path;
+
+use crate::platform::credentials;
 
 type SettingsMap = BTreeMap<String, BTreeMap<String, String>>;
 static NEXT_TEMP_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -25,12 +23,9 @@ pub struct Storage {
 }
 
 impl Storage {
-    pub fn open() -> Result<Self> {
-        let settings_path = app_data_dir()?.join("settings.json");
-        Self::at_path(settings_path)
-    }
-
-    pub(crate) fn at_path(settings_path: PathBuf) -> Result<Self> {
+    /// Open settings stored at an explicit path, creating its parent directory if needed.
+    pub fn open_at(settings_path: impl Into<PathBuf>) -> Result<Self> {
+        let settings_path = settings_path.into();
         if let Some(parent) = settings_path.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("could not create settings directory {}", parent.display())
@@ -92,54 +87,15 @@ impl Storage {
     /// Read a secret from the operating system's credential store.
     /// `namespace` maps to the credential-store service; `key` maps to its account.
     pub fn get_secret(&self, namespace: &str, key: &str) -> Result<Option<String>> {
-        #[cfg(windows)]
-        {
-            let entry = keyring::Entry::new(namespace, key)
-                .context("could not open credential-store entry")?;
-            return match entry.get_password() {
-                Ok(secret) => Ok(Some(secret)),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(error) => Err(error).context("could not read credential-store entry"),
-            };
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (namespace, key);
-            bail!("secure credential storage is not configured for this platform")
-        }
+        credentials::get(namespace, key)
     }
 
     pub fn set_secret(&self, namespace: &str, key: &str, secret: &str) -> Result<()> {
-        #[cfg(windows)]
-        {
-            let entry = keyring::Entry::new(namespace, key)
-                .context("could not open credential-store entry")?;
-            return entry
-                .set_password(secret)
-                .context("could not write credential-store entry");
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (namespace, key, secret);
-            bail!("secure credential storage is not configured for this platform")
-        }
+        credentials::set(namespace, key, secret)
     }
 
     pub fn delete_secret(&self, namespace: &str, key: &str) -> Result<()> {
-        #[cfg(windows)]
-        {
-            let entry = keyring::Entry::new(namespace, key)
-                .context("could not open credential-store entry")?;
-            return match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(error) => Err(error).context("could not delete credential-store entry"),
-            };
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (namespace, key);
-            bail!("secure credential storage is not configured for this platform")
-        }
+        credentials::delete(namespace, key)
     }
 
     fn persist(&self, settings: &SettingsMap) -> Result<()> {
@@ -221,21 +177,6 @@ fn read_settings(path: &PathBuf) -> Result<SettingsMap> {
     }
 }
 
-fn app_data_dir() -> Result<PathBuf> {
-    #[cfg(windows)]
-    let root = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .context("APPDATA is unavailable")?;
-
-    #[cfg(not(windows))]
-    let root = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))
-        .context("could not determine the application settings directory")?;
-
-    Ok(root.join("VoiceRoomBot"))
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -260,7 +201,7 @@ mod tests {
     #[test]
     fn settings_round_trip_and_keep_namespaces_separate() {
         let path = test_path();
-        let storage = Storage::at_path(path.clone()).unwrap();
+        let storage = Storage::open_at(path.clone()).unwrap();
         storage
             .set_settings(&[("one", "value", "first"), ("two", "value", "second")])
             .unwrap();
@@ -268,7 +209,7 @@ mod tests {
             .set_settings(&[("one", "value", "updated")])
             .unwrap();
 
-        let reopened = Storage::at_path(path.clone()).unwrap();
+        let reopened = Storage::open_at(path.clone()).unwrap();
         assert_eq!(
             reopened.get_setting("one", "value").as_deref(),
             Some("updated")
@@ -285,13 +226,13 @@ mod tests {
     #[test]
     fn independently_opened_stores_merge_against_latest_file() {
         let path = test_path();
-        let first = Storage::at_path(path.clone()).unwrap();
-        let second = Storage::at_path(path.clone()).unwrap();
+        let first = Storage::open_at(path.clone()).unwrap();
+        let second = Storage::open_at(path.clone()).unwrap();
 
         first.set_settings(&[("one", "value", "first")]).unwrap();
         second.set_settings(&[("two", "value", "second")]).unwrap();
 
-        let reopened = Storage::at_path(path.clone()).unwrap();
+        let reopened = Storage::open_at(path.clone()).unwrap();
         assert_eq!(
             reopened.get_setting("one", "value").as_deref(),
             Some("first")
@@ -303,5 +244,32 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(path.with_extension("json.lock")).unwrap();
+    }
+
+    #[test]
+    fn open_at_creates_and_uses_the_supplied_nested_path() {
+        let path = std::env::temp_dir()
+            .join(format!(
+                "voice-room-bot-storage-path-{}-{}",
+                std::process::id(),
+                NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+            ))
+            .join("custom")
+            .join("settings.json");
+        let storage = Storage::open_at(path.clone()).unwrap();
+        storage
+            .set_settings(&[("custom", "location", "preserved")])
+            .unwrap();
+
+        let reopened = Storage::open_at(path.clone()).unwrap();
+        assert_eq!(
+            reopened.get_setting("custom", "location").as_deref(),
+            Some("preserved")
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("json.lock")).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        std::fs::remove_dir(path.parent().unwrap().parent().unwrap()).unwrap();
     }
 }

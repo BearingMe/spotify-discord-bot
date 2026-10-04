@@ -5,15 +5,32 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, warn};
 
 use crate::{
-    integrations::discord::{self, DiscordConnectionState, DiscordEvent},
-    libs::{audio::AudioBridge, storage::Storage},
-    providers::{AudioProvider, ProviderEvent, spotify::SpotifyProvider},
+    adapters::{
+        discord::{self, DiscordConnectionState, DiscordEvent},
+        spotify::SpotifyProvider,
+    },
+    modules::{
+        audio::{AudioBridge, AudioProvider, ProviderEvent},
+        storage::Storage,
+    },
 };
 
 pub mod config;
+mod headless;
 pub mod status;
+mod storage;
+pub mod ui;
 
 use self::{config::AppConfig, status::StatusReporter};
+
+pub fn entry() -> Result<()> {
+    crate::platform::initialize();
+    if crate::platform::environment::has_argument("--headless") {
+        headless::run()
+    } else {
+        ui::launch()
+    }
+}
 
 pub async fn run(
     storage: Storage,

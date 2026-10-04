@@ -7,7 +7,7 @@ use librespot_playback::{
     decoder::AudioPacket,
 };
 
-use crate::libs::audio::AudioBridge;
+use crate::modules::audio::AudioBridge;
 
 pub struct SpotifySink {
     bridge: Arc<AudioBridge>,

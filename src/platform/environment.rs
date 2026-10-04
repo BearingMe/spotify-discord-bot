@@ -1,6 +1,10 @@
 /// Return an environment variable when it exists and is not blank.
-pub fn non_empty_var(name: &str) -> Option<String> {
+pub(crate) fn non_empty_var(name: &str) -> Option<String> {
     non_empty(std::env::var(name).ok())
+}
+
+pub(crate) fn has_argument(value: &str) -> bool {
+    std::env::args().any(|argument| argument == value)
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {

@@ -3,7 +3,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use songbird::input::{Input, RawAdapter};
 use symphonia::core::io::MediaSource;
 
-use crate::libs::audio::AudioReader;
+use crate::modules::audio::AudioReader;
 
 struct DiscordAudioReader(AudioReader);
 
@@ -36,7 +36,7 @@ pub fn pcm_input(reader: AudioReader) -> Input {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::libs::audio::AudioBridge;
+    use crate::modules::audio::AudioBridge;
     use std::sync::Arc;
 
     #[tokio::test]

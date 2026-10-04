@@ -10,43 +10,33 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt;
-use librespot_connect::{ConnectConfig, Spirc};
-use librespot_core::{Session, SessionConfig, cache::Cache};
-use librespot_discovery::{Credentials, Discovery};
-use librespot_playback::{
-    config::PlayerConfig,
-    mixer::{self, MixerConfig},
-    player::{Player, PlayerEvent},
-};
+use librespot_connect::Spirc;
+use librespot_core::{SessionConfig, cache::Cache};
+use librespot_discovery::Discovery;
 use tokio::sync::watch;
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 use tracing::{info, warn};
-use uuid::Uuid;
 
-use crate::{
-    libs::{audio::AudioBridge, storage::Storage},
-    utils::{
-        formatting::format_duration,
-        timing::{future_or_shutdown, wait_for_optional_task},
-    },
+use crate::modules::{
+    audio::{AudioBridge, AudioProvider, ProviderEvent},
+    storage::Storage,
 };
 
-use super::{AudioProvider, ProviderEvent};
+use super::{
+    credentials::{load_saved_credentials, store_credentials},
+    device::{data_dir, load_or_create_device_id},
+    player::start_spirc,
+    shutdown::{future_or_shutdown, wait_for_optional_task},
+};
 
-mod sink;
-use self::sink::SpotifySink;
-
-const CREDENTIAL_NAMESPACE: &str = "VoiceRoomBot";
-const CREDENTIAL_KEY: &str = "Spotify Connect";
-
-pub struct SpotifyProvider {
+pub(crate) struct SpotifyProvider {
     device_name: String,
     storage: Storage,
     connected: Arc<AtomicBool>,
 }
 
 impl SpotifyProvider {
-    pub fn new(device_name: String, storage: Storage) -> Self {
+    pub(crate) fn new(device_name: String, storage: Storage) -> Self {
         Self {
             device_name,
             storage,
@@ -68,10 +58,7 @@ impl SpotifyProvider {
             return Ok(());
         }
 
-        let app_data = std::env::var_os("APPDATA").map(PathBuf::from).context(
-            "APPDATA is unavailable; the Spotify receiver requires a Windows user profile",
-        )?;
-        let data_dir = app_data.join("VoiceRoomBot").join("Spotify");
+        let data_dir = data_dir()?;
         std::fs::create_dir_all(&data_dir).context("could not create Spotify data directory")?;
 
         let device_id = load_or_create_device_id(&data_dir)?;
@@ -227,178 +214,5 @@ impl AudioProvider for SpotifyProvider {
         shutdown: &'a mut watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(self.run_inner(audio_bridge, events, shutdown))
-    }
-}
-
-fn load_saved_credentials(storage: &Storage) -> Option<Credentials> {
-    match storage.get_secret(CREDENTIAL_NAMESPACE, CREDENTIAL_KEY) {
-        Ok(Some(value)) => match serde_json::from_str(&value) {
-            Ok(credentials) => Some(credentials),
-            Err(err) => {
-                warn!(%err, "Saved Spotify credentials are invalid; pair the receiver again");
-                None
-            }
-        },
-        Ok(None) => None,
-        Err(err) => {
-            warn!(%err, "Could not read saved Spotify credentials; pair the receiver again");
-            None
-        }
-    }
-}
-
-pub fn has_saved_credentials(storage: &Storage) -> Result<bool> {
-    Ok(storage
-        .get_secret(CREDENTIAL_NAMESPACE, CREDENTIAL_KEY)?
-        .is_some())
-}
-
-pub fn forget_saved_credentials(storage: &Storage) -> Result<()> {
-    storage.delete_secret(CREDENTIAL_NAMESPACE, CREDENTIAL_KEY)
-}
-
-fn store_credentials(storage: &Storage, credentials: &Credentials) {
-    let result = (|| -> Result<()> {
-        let serialized = serde_json::to_string(credentials)?;
-        storage.set_secret(CREDENTIAL_NAMESPACE, CREDENTIAL_KEY, &serialized)
-    })();
-    if let Err(err) = result {
-        warn!(%err, "Could not persist Spotify credentials in the credential store");
-    }
-}
-
-async fn start_spirc(
-    credentials: Credentials,
-    session_config: SessionConfig,
-    cache: Cache,
-    audio_bridge: Arc<AudioBridge>,
-    events: UnboundedSender<ProviderEvent>,
-    device_name: String,
-) -> Result<(
-    Spirc,
-    impl std::future::Future<Output = ()> + Send + 'static,
-)> {
-    let session = Session::new(session_config, Some(cache));
-    let mixer_builder = mixer::find(None).context("librespot has no software mixer")?;
-    let mixer = mixer_builder(MixerConfig::default())?;
-    let sink_bridge = audio_bridge.clone();
-    let player = Player::new(
-        PlayerConfig::default(),
-        session.clone(),
-        mixer.get_soft_volume(),
-        move || Box::new(SpotifySink::new(sink_bridge.clone())),
-    );
-    let mut player_events = player.get_player_event_channel();
-    let seek_bridge = audio_bridge.clone();
-    let provider_events = events;
-    tokio::spawn(async move {
-        while let Some(event) = player_events.recv().await {
-            if let PlayerEvent::Seeked { position_ms, .. } = &event {
-                // Clear queued bridge PCM immediately. The notification also
-                // tells the audio consumer to replace its reader, which
-                // discards any audio already read ahead by its decoder.
-                seek_bridge.flush();
-                let _ = provider_events.send(ProviderEvent::PlaybackDiscontinuity);
-                info!(position_ms, "Spotify playback seeked");
-            }
-            if let Some(activity) = playback_event_activity(&event) {
-                info!(%activity, "Spotify playback event");
-                let _ = provider_events.send(ProviderEvent::Activity(activity));
-            }
-        }
-    });
-    let connect_config = ConnectConfig {
-        name: device_name,
-        ..ConnectConfig::default()
-    };
-
-    Spirc::new(connect_config, session, credentials, player, mixer)
-        .await
-        .context("Spotify authentication or Connect initialization failed")
-}
-
-fn playback_event_activity(event: &PlayerEvent) -> Option<String> {
-    match event {
-        PlayerEvent::Loading { position_ms, .. } => {
-            Some(format!("Spotify loading from {}s", position_ms / 1000))
-        }
-        PlayerEvent::Playing { position_ms, .. } => {
-            Some(format!("Spotify playing from {}s", position_ms / 1000))
-        }
-        PlayerEvent::Paused { position_ms, .. } => {
-            Some(format!("Spotify paused at {}s", position_ms / 1000))
-        }
-        PlayerEvent::Stopped { .. } => Some("Spotify playback stopped".to_owned()),
-        PlayerEvent::EndOfTrack { .. } => Some("Spotify reached end of track".to_owned()),
-        PlayerEvent::Unavailable { .. } => Some("Spotify track is unavailable".to_owned()),
-        PlayerEvent::SessionConnected { .. } => Some("Spotify remote session connected".to_owned()),
-        PlayerEvent::SessionDisconnected { .. } => {
-            Some("Spotify remote session disconnected".to_owned())
-        }
-        PlayerEvent::AutoPlayChanged { auto_play } => Some(format!(
-            "Spotify autoplay {}",
-            if *auto_play { "enabled" } else { "disabled" }
-        )),
-        PlayerEvent::TrackChanged { audio_item } => Some(format!(
-            "Spotify track: {} ({})",
-            audio_item.name,
-            format_duration(std::time::Duration::from_millis(
-                audio_item.duration_ms as u64
-            ))
-        )),
-        _ => None,
-    }
-}
-
-fn load_or_create_device_id(data_dir: &std::path::Path) -> Result<String> {
-    let path = data_dir.join("device-id");
-    match std::fs::read_to_string(&path) {
-        Ok(value) => {
-            let value = value.trim();
-            Uuid::parse_str(value).context("cached Spotify device ID is invalid")?;
-            Ok(value.to_owned())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let device_id = Uuid::new_v4().to_string();
-            std::fs::write(&path, &device_id).context("could not save Spotify device ID")?;
-            Ok(device_id)
-        }
-        Err(err) => Err(err).context("could not read Spotify device ID"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn local_uri() -> librespot_core::SpotifyUri {
-        librespot_core::SpotifyUri::Local {
-            artist: "artist".to_owned(),
-            album_title: "album".to_owned(),
-            track_title: "track".to_owned(),
-            duration: std::time::Duration::from_secs(180),
-        }
-    }
-
-    #[test]
-    fn playback_activity_reports_position_and_track_end() {
-        let playing = PlayerEvent::Playing {
-            play_request_id: 1,
-            track_id: local_uri(),
-            position_ms: 65_000,
-        };
-        let ended = PlayerEvent::EndOfTrack {
-            play_request_id: 1,
-            track_id: local_uri(),
-        };
-
-        assert_eq!(
-            playback_event_activity(&playing).as_deref(),
-            Some("Spotify playing from 65s")
-        );
-        assert_eq!(
-            playback_event_activity(&ended).as_deref(),
-            Some("Spotify reached end of track")
-        );
     }
 }

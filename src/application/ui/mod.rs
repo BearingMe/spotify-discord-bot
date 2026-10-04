@@ -5,13 +5,14 @@ use eframe::egui;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
+    adapters::spotify,
     application::{
         self,
         config::Settings,
         status::{AppStatus, StatusReporter},
     },
-    libs::storage::Storage,
-    providers::spotify,
+    modules::storage::Storage,
+    platform::environment::non_empty_var,
 };
 
 enum UiCommand {
@@ -99,9 +100,7 @@ impl BotApp {
     fn forget_discord_token(&mut self) {
         match Settings::delete_discord_token(&self.storage) {
             Ok(()) => {
-                self.discord_token_configured = std::env::var("DISCORD_TOKEN")
-                    .ok()
-                    .is_some_and(|token| !token.trim().is_empty());
+                self.discord_token_configured = non_empty_var("DISCORD_TOKEN").is_some();
                 self.settings_feedback = Some(if self.discord_token_configured {
                     "Stored token removed. DISCORD_TOKEN environment fallback is still configured."
                         .into()
@@ -313,7 +312,7 @@ fn state_color(value: &str) -> egui::Color32 {
 }
 
 pub fn launch() -> Result<()> {
-    let storage = Storage::open()?;
+    let storage = super::storage::open()?;
     let settings = Settings::load(&storage);
     let (discord_token_configured, discord_status_error) =
         match Settings::has_discord_token(&storage) {

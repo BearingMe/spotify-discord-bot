@@ -4,7 +4,8 @@ use anyhow::{Context as _, Result, bail};
 use tracing::warn;
 
 use crate::{
-    integrations::discord::DiscordConfig, libs::storage::Storage, utils::env::non_empty_var,
+    adapters::discord::DiscordConfig, modules::storage::Storage,
+    platform::environment::non_empty_var,
 };
 
 const DISCORD_NAMESPACE: &str = "VoiceRoomBot";
@@ -191,7 +192,7 @@ mod tests {
             std::process::id(),
             NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        let first = Storage::at_path(path.clone()).unwrap();
+        let first = Storage::open_at(path.clone()).unwrap();
         first
             .set_settings(&[
                 ("discord", "guild_id", "100"),
@@ -199,7 +200,7 @@ mod tests {
                 ("spotify", "device_name", "Old receiver"),
             ])
             .unwrap();
-        let second = Storage::at_path(path.clone()).unwrap();
+        let second = Storage::open_at(path.clone()).unwrap();
         first
             .set_settings(&[
                 ("discord", "guild_id", "101"),
@@ -229,7 +230,7 @@ mod tests {
             std::process::id(),
             NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        let storage = Storage::at_path(path.clone()).unwrap();
+        let storage = Storage::open_at(path.clone()).unwrap();
         storage
             .set_settings(&[
                 ("discord", "guild_id", "100"),
@@ -245,7 +246,7 @@ mod tests {
         stale_form.spotify_device_name = "New receiver".to_owned();
         stale_form.save(&storage).unwrap();
 
-        let reopened = Storage::at_path(path.clone()).unwrap();
+        let reopened = Storage::open_at(path.clone()).unwrap();
         assert_eq!(
             reopened.get_setting("discord", "guild_id").as_deref(),
             Some("101")

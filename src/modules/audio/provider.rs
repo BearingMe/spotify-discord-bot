@@ -3,9 +3,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use anyhow::Result;
 use tokio::sync::{mpsc::UnboundedSender, watch};
 
-use crate::libs::audio::AudioBridge;
-
-pub mod spotify;
+use super::AudioBridge;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderEvent {
