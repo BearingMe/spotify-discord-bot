@@ -186,21 +186,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use rstest::{fixture, rstest};
+    use tempfile::TempDir;
 
-    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
-
-    fn test_path() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "voice-room-bot-storage-{}-{}.json",
-            std::process::id(),
-            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
-        ))
+    #[fixture]
+    fn settings_dir() -> TempDir {
+        tempfile::tempdir().expect("create isolated settings directory")
     }
 
-    #[test]
-    fn settings_round_trip_and_keep_namespaces_separate() {
-        let path = test_path();
+    #[rstest]
+    fn settings_round_trip_and_keep_namespaces_separate(settings_dir: TempDir) {
+        let path = settings_dir.path().join("settings.json");
         let storage = Storage::open_at(path.clone()).unwrap();
         storage
             .set_settings(&[("one", "value", "first"), ("two", "value", "second")])
@@ -218,14 +214,11 @@ mod tests {
             reopened.get_setting("two", "value").as_deref(),
             Some("second")
         );
-
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_file(path.with_extension("json.lock")).unwrap();
     }
 
-    #[test]
-    fn independently_opened_stores_merge_against_latest_file() {
-        let path = test_path();
+    #[rstest]
+    fn independently_opened_stores_merge_against_latest_file(settings_dir: TempDir) {
+        let path = settings_dir.path().join("settings.json");
         let first = Storage::open_at(path.clone()).unwrap();
         let second = Storage::open_at(path.clone()).unwrap();
 
@@ -241,21 +234,11 @@ mod tests {
             reopened.get_setting("two", "value").as_deref(),
             Some("second")
         );
-
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_file(path.with_extension("json.lock")).unwrap();
     }
 
-    #[test]
-    fn open_at_creates_and_uses_the_supplied_nested_path() {
-        let path = std::env::temp_dir()
-            .join(format!(
-                "voice-room-bot-storage-path-{}-{}",
-                std::process::id(),
-                NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
-            ))
-            .join("custom")
-            .join("settings.json");
+    #[rstest]
+    fn open_at_creates_and_uses_the_supplied_nested_path(settings_dir: TempDir) {
+        let path = settings_dir.path().join("custom").join("settings.json");
         let storage = Storage::open_at(path.clone()).unwrap();
         storage
             .set_settings(&[("custom", "location", "preserved")])
@@ -266,10 +249,5 @@ mod tests {
             reopened.get_setting("custom", "location").as_deref(),
             Some("preserved")
         );
-
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_file(path.with_extension("json.lock")).unwrap();
-        std::fs::remove_dir(path.parent().unwrap()).unwrap();
-        std::fs::remove_dir(path.parent().unwrap().parent().unwrap()).unwrap();
     }
 }

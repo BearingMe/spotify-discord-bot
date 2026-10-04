@@ -181,17 +181,17 @@ fn parse_control_user_ids(value: &str) -> Result<HashSet<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use rstest::{fixture, rstest};
+    use tempfile::TempDir;
 
-    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+    #[fixture]
+    fn settings_dir() -> TempDir {
+        tempfile::tempdir().expect("create isolated application settings directory")
+    }
 
-    #[test]
-    fn fresh_settings_include_changes_from_another_instance() {
-        let path = std::env::temp_dir().join(format!(
-            "voice-room-bot-app-settings-{}-{}.json",
-            std::process::id(),
-            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
-        ));
+    #[rstest]
+    fn fresh_settings_include_changes_from_another_instance(settings_dir: TempDir) {
+        let path = settings_dir.path().join("settings.json");
         let first = Storage::open_at(path.clone()).unwrap();
         first
             .set_settings(&[
@@ -218,18 +218,11 @@ mod tests {
             second.get_setting("discord", "control_user_ids").as_deref(),
             Some("200")
         );
-
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_file(path.with_extension("json.lock")).unwrap();
     }
 
-    #[test]
-    fn stale_settings_form_only_saves_fields_the_user_changed() {
-        let path = std::env::temp_dir().join(format!(
-            "voice-room-bot-app-settings-{}-{}.json",
-            std::process::id(),
-            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
-        ));
+    #[rstest]
+    fn stale_settings_form_only_saves_fields_the_user_changed(settings_dir: TempDir) {
+        let path = settings_dir.path().join("settings.json");
         let storage = Storage::open_at(path.clone()).unwrap();
         storage
             .set_settings(&[
@@ -255,8 +248,5 @@ mod tests {
             reopened.get_setting("spotify", "device_name").as_deref(),
             Some("New receiver")
         );
-
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_file(path.with_extension("json.lock")).unwrap();
     }
 }

@@ -107,6 +107,12 @@ fn playback_event_activity(event: &PlayerEvent) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
+
+    enum ActivityEvent {
+        Playing(u32),
+        EndOfTrack,
+    }
 
     fn local_uri() -> librespot_core::SpotifyUri {
         librespot_core::SpotifyUri::Local {
@@ -117,31 +123,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn playback_activity_reports_position_and_track_end() {
-        let playing = PlayerEvent::Playing {
-            play_request_id: 1,
-            track_id: local_uri(),
-            position_ms: 65_000,
-        };
-        let ended = PlayerEvent::EndOfTrack {
-            play_request_id: 1,
-            track_id: local_uri(),
+    #[rstest]
+    #[case::playing_at_sixty_five_seconds(
+        ActivityEvent::Playing(65_000),
+        "Spotify playing from 65s"
+    )]
+    #[case::track_end(ActivityEvent::EndOfTrack, "Spotify reached end of track")]
+    fn playback_activity_reports_position_and_track_end(
+        #[case] activity: ActivityEvent,
+        #[case] expected: &str,
+    ) {
+        let event = match activity {
+            ActivityEvent::Playing(position_ms) => PlayerEvent::Playing {
+                play_request_id: 1,
+                track_id: local_uri(),
+                position_ms,
+            },
+            ActivityEvent::EndOfTrack => PlayerEvent::EndOfTrack {
+                play_request_id: 1,
+                track_id: local_uri(),
+            },
         };
 
-        assert_eq!(
-            playback_event_activity(&playing).as_deref(),
-            Some("Spotify playing from 65s")
-        );
-        assert_eq!(
-            playback_event_activity(&ended).as_deref(),
-            Some("Spotify reached end of track")
-        );
+        assert_eq!(playback_event_activity(&event).as_deref(), Some(expected));
     }
 
-    #[test]
-    fn formats_track_durations_as_minutes_and_seconds() {
-        assert_eq!(format_duration(Duration::from_secs(65)), "1:05");
-        assert_eq!(format_duration(Duration::from_secs(3_661)), "61:01");
+    #[rstest]
+    #[case::zero_seconds(0, "0:00")]
+    #[case::seconds_below_one_minute(59, "0:59")]
+    #[case::minute_and_seconds(65, "1:05")]
+    #[case::over_one_hour(3_661, "61:01")]
+    fn formats_track_durations_as_minutes_and_seconds(
+        #[case] seconds: u64,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(format_duration(Duration::from_secs(seconds)), expected);
     }
 }

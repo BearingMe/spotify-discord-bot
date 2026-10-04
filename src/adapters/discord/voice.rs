@@ -502,25 +502,50 @@ fn voice_channel_is_full(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
-    #[test]
-    fn join_preflight_reports_required_permissions() {
-        assert!(missing_join_permissions(true, true).is_empty());
-        assert_eq!(missing_join_permissions(false, true), ["View Channel"]);
-        assert_eq!(missing_join_permissions(true, false), ["Connect"]);
+    #[rstest]
+    #[case::all_required_permissions(true, true, &[])]
+    #[case::view_permission_missing(false, true, &["View Channel"])]
+    #[case::connect_permission_missing(true, false, &["Connect"])]
+    #[case::both_permissions_missing(
+        false,
+        false,
+        &["View Channel", "Connect"]
+    )]
+    fn join_preflight_reports_required_permissions(
+        #[case] can_view_channel: bool,
+        #[case] can_connect: bool,
+        #[case] expected: &[&str],
+    ) {
         assert_eq!(
-            missing_join_permissions(false, false),
-            ["View Channel", "Connect"]
+            missing_join_permissions(can_view_channel, can_connect),
+            expected
         );
     }
 
-    #[test]
-    fn capacity_preflight_accounts_for_existing_bot_and_move_permission() {
-        assert!(voice_channel_is_full(5, Some(5), false, false));
-        assert!(!voice_channel_is_full(4, Some(5), false, false));
-        assert!(!voice_channel_is_full(5, Some(5), true, false));
-        assert!(!voice_channel_is_full(5, Some(5), false, true));
-        assert!(!voice_channel_is_full(50, Some(0), false, false));
-        assert!(!voice_channel_is_full(50, None, false, false));
+    #[rstest]
+    #[case::at_capacity(5, Some(5), false, false, true)]
+    #[case::below_capacity(4, Some(5), false, false, false)]
+    #[case::bot_already_in_channel(5, Some(5), true, false, false)]
+    #[case::can_move_members(5, Some(5), false, true, false)]
+    #[case::unlimited_zero_limit(50, Some(0), false, false, false)]
+    #[case::no_limit(50, None, false, false, false)]
+    fn capacity_preflight_accounts_for_existing_bot_and_move_permission(
+        #[case] occupants: usize,
+        #[case] user_limit: Option<u32>,
+        #[case] bot_already_in_channel: bool,
+        #[case] can_move_members: bool,
+        #[case] expected_full: bool,
+    ) {
+        assert_eq!(
+            voice_channel_is_full(
+                occupants,
+                user_limit,
+                bot_already_in_channel,
+                can_move_members
+            ),
+            expected_full
+        );
     }
 }

@@ -14,14 +14,17 @@ fn non_empty(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
-    #[test]
-    fn filters_missing_and_blank_values() {
-        assert_eq!(non_empty(None), None);
-        assert_eq!(non_empty(Some("  \t".to_owned())), None);
-        assert_eq!(
-            non_empty(Some(" token ".to_owned())).as_deref(),
-            Some(" token ")
-        );
+    #[rstest]
+    #[case::missing(None, None)]
+    #[case::empty(Some("".to_owned()), None)]
+    #[case::whitespace_only(Some("  \t".to_owned()), None)]
+    #[case::nonblank_is_preserved(Some(" token ".to_owned()), Some(" token "))]
+    fn filters_missing_and_blank_values(
+        #[case] value: Option<String>,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(non_empty(value).as_deref(), expected);
     }
 }
