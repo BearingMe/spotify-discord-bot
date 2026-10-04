@@ -266,8 +266,9 @@ impl eframe::App for BotApp {
                     ui.label(if self.spotify_paired {
                         "Spotify pairing saved securely"
                     } else {
-                        "Spotify not paired; select the receiver in Spotify to pair"
+                        "Spotify not paired; run /pair in Discord before selecting the receiver"
                     });
+                    ui.label("Pairing authorization accepts one transfer and expires after 60 seconds.");
                     ui.horizontal(|ui| {
                         if ui.button("Refresh pairing status").clicked() {
                             self.refresh_spotify_pairing();

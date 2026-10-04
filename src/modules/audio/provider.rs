@@ -17,6 +17,11 @@ pub trait AudioProvider: Send + Sync {
 
     fn is_connected(&self) -> bool;
 
+    /// Authorize one short-lived credential transfer, if supported.
+    fn authorize_pairing(&self) -> bool {
+        false
+    }
+
     fn start<'a>(
         &'a self,
         audio_bridge: Arc<AudioBridge>,

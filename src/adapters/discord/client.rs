@@ -103,6 +103,8 @@ impl EventHandler for Handler {
                 .description("Join your voice channel and play the configured audio provider"),
             CreateCommand::new("leave").description("Stop audio and leave the voice channel"),
             CreateCommand::new("status").description("Show provider and voice connection status"),
+            CreateCommand::new("pair")
+                .description("Authorize one Spotify pairing for the next 60 seconds"),
         ];
 
         let result = if let Some(guild_id) = self.config.guild_scope {
@@ -155,6 +157,7 @@ impl EventHandler for Handler {
             "join" => super::commands::join_command(&ctx, &command, self).await,
             "leave" => super::commands::leave_command(&ctx, &command, self).await,
             "status" => super::commands::status_command(&ctx, &command, self).await,
+            "pair" => super::commands::pair_command(&ctx, &command, self).await,
             _ => {}
         }
     }

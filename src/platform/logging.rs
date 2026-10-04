@@ -115,7 +115,7 @@ fn configured_filter() -> EnvFilter {
 }
 
 fn filter_from_spec(specification: Option<&str>) -> EnvFilter {
-    match specification {
+    let filter = match specification {
         Some(specification) => match EnvFilter::try_new(specification) {
             Ok(filter) => filter,
             Err(_) => {
@@ -124,7 +124,13 @@ fn filter_from_spec(specification: Option<&str>) -> EnvFilter {
             }
         },
         None => default_filter(),
-    }
+    };
+    // librespot's login5 trace event prints its access token with Debug.
+    filter.add_directive(
+        "librespot_core::login5=off"
+            .parse()
+            .expect("the sensitive-target filter directive is valid"),
+    )
 }
 
 fn default_filter() -> EnvFilter {
@@ -146,10 +152,33 @@ fn build_file_appender(directory: &Path) -> anyhow::Result<RollingFileAppender> 
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use super::*;
     use tempfile::TempDir;
+    use tracing::{Event, Subscriber};
+    use tracing_subscriber::{Layer, layer::Context};
+
+    struct TargetCapture {
+        secret_target_seen: Arc<AtomicBool>,
+        safe_target_seen: Arc<AtomicBool>,
+    }
+
+    impl<S: Subscriber> Layer<S> for TargetCapture {
+        fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+            match event.metadata().target() {
+                "librespot_core::login5" => self.secret_target_seen.store(true, Ordering::Relaxed),
+                "safe_target" => self.safe_target_seen.store(true, Ordering::Relaxed),
+                _ => {}
+            }
+        }
+    }
 
     fn log_contents(directory: &Path) -> String {
         let log_path = fs::read_dir(directory)
@@ -196,12 +225,33 @@ mod tests {
     fn invalid_filter_falls_back_to_application_info_and_dependency_warnings() {
         assert_eq!(
             filter_from_spec(Some("voice_room_bot=not-a-level")).to_string(),
-            default_filter().to_string()
+            filter_from_spec(None).to_string()
         );
-        assert_eq!(
-            filter_from_spec(None).to_string(),
-            default_filter().to_string()
+        assert!(
+            filter_from_spec(None)
+                .to_string()
+                .contains("librespot_core::login5=off")
         );
+    }
+
+    #[test]
+    fn sensitive_librespot_login_target_stays_disabled_with_trace_filter() {
+        let secret_target_seen = Arc::new(AtomicBool::new(false));
+        let safe_target_seen = Arc::new(AtomicBool::new(false));
+        let subscriber = tracing_subscriber::registry()
+            .with(filter_from_spec(Some("trace")))
+            .with(TargetCapture {
+                secret_target_seen: secret_target_seen.clone(),
+                safe_target_seen: safe_target_seen.clone(),
+            });
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "librespot_core::login5", "fake Spotify access token");
+            tracing::trace!(target: "safe_target", "safe diagnostic marker");
+        });
+
+        assert!(!secret_target_seen.load(Ordering::Relaxed));
+        assert!(safe_target_seen.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -7,6 +7,7 @@ A Windows-compatible Discord voice bot written in Rust. It advertises an unoffic
 - `/join` — join your voice channel and route the Spotify Connect receiver into it.
 - `/leave` — stop audio and disconnect from the current voice channel.
 - `/status` — show Spotify authentication and voice connection status.
+- `/pair` — authorize one Spotify credential transfer for 60 seconds.
 
 ## Windows setup
 
@@ -52,11 +53,11 @@ The application does not intentionally log Discord tokens or Spotify credentials
 ## Spotify playback
 
 1. Start the bot. The receiver is advertised on the local network as the configured `SPOTIFY_DEVICE_NAME` (default `Discord Music Receiver`).
-2. On first use, select that device in the Spotify app to authorize the receiver. Keep the phone and bot on the same LAN and allow the bot through Windows Firewall for private networks; discovery uses mDNS and the receiver also accepts local-network connections.
+2. From an authorized Discord account, run `/pair`, then select the receiver in Spotify within 60 seconds. Each authorization accepts only one credential transfer. Keep the phone and bot on the same LAN and allow the bot through Windows Firewall for private networks; discovery uses mDNS and the receiver also accepts local-network connections.
 3. Run `/join` in the Discord server, then start or transfer Spotify playback to the receiver from the app. Use the app for playlist selection, pause, skip, seek, and volume.
 4. Run `/leave` from the voice channel where the bot is connected to stop forwarding audio and disconnect.
 
-Spotify Connect credentials are stored in the current Windows user's Credential Manager. Pair or change accounts by selecting the receiver in the Spotify app; the Settings panel can show or forget the saved pairing. The receiver's stable device ID is stored under `%APPDATA%\VoiceRoomBot\Spotify`. Spotify Connect is unofficial, depends on Spotify's service behavior, and may stop working if Spotify changes that service. Ensure your use complies with applicable service terms and music-streaming rights.
+Spotify Connect credentials are stored in the current Windows user's Credential Manager. New pairings and account changes are accepted only after an authorized `/pair` command; a failed new login does not replace a working session. The Settings panel can show or forget the saved pairing. The receiver's stable device ID is stored under `%APPDATA%\VoiceRoomBot\Spotify`. Spotify Connect is unofficial, depends on Spotify's service behavior, and may stop working if Spotify changes that service. Ensure your use complies with applicable service terms and music-streaming rights.
 
 ## Build a standalone executable
 

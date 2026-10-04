@@ -6,13 +6,14 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt;
 use librespot_connect::Spirc;
 use librespot_core::{SessionConfig, cache::Cache};
-use librespot_discovery::Discovery;
+use librespot_discovery::{Discovery, PairingAuthorization};
 use tokio::sync::watch;
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 use tracing::{info, warn};
@@ -33,7 +34,10 @@ pub(crate) struct SpotifyProvider {
     device_name: String,
     storage: Storage,
     connected: Arc<AtomicBool>,
+    pairing_authorization: PairingAuthorization,
 }
+
+const PAIRING_AUTHORIZATION_WINDOW: Duration = Duration::from_secs(60);
 
 impl SpotifyProvider {
     pub(crate) fn new(device_name: String, storage: Storage) -> Self {
@@ -41,6 +45,7 @@ impl SpotifyProvider {
             device_name,
             storage,
             connected: Arc::new(AtomicBool::new(false)),
+            pairing_authorization: PairingAuthorization::default(),
         }
     }
 
@@ -73,6 +78,7 @@ impl SpotifyProvider {
         };
         let mut discovery = Discovery::builder(device_id, session_config.client_id.clone())
             .name(self.device_name.clone())
+            .pairing_authorization(self.pairing_authorization.clone())
             .launch()
             .context("could not start Spotify LAN discovery; check mDNS and firewall settings")?;
 
@@ -126,17 +132,6 @@ impl SpotifyProvider {
                         bail!("Spotify discovery stream ended unexpectedly");
                     };
 
-                    self.connected.store(false, Ordering::Relaxed);
-                    audio_bridge.flush();
-                    if let Some(spirc) = active_spirc.take()
-                        && let Err(err) = spirc.shutdown()
-                    {
-                        warn!(error = %crate::platform::format_error_chain(&err), "Could not cleanly stop the previous Spotify session");
-                    }
-                    if let Some(task) = active_task.take() {
-                        let _ = task.await;
-                    }
-
                     let mut startup_shutdown = shutdown.clone();
                     let started = future_or_shutdown(
                         start_spirc(
@@ -151,10 +146,28 @@ impl SpotifyProvider {
                     )
                     .await;
                     let Some(started) = started else {
+                        self.connected.store(false, Ordering::Relaxed);
+                        audio_bridge.flush();
+                        if let Some(spirc) = active_spirc.take() {
+                            let _ = spirc.shutdown();
+                        }
+                        if let Some(task) = active_task.take() {
+                            let _ = task.await;
+                        }
                         return Ok(());
                     };
                     match started {
                         Ok((spirc, task)) => {
+                            self.connected.store(false, Ordering::Relaxed);
+                            audio_bridge.flush();
+                            if let Some(previous) = active_spirc.take()
+                                && let Err(err) = previous.shutdown()
+                            {
+                                warn!(error = %crate::platform::format_error_chain(&err), "Could not cleanly stop the previous Spotify session");
+                            }
+                            if let Some(task) = active_task.take() {
+                                let _ = task.await;
+                            }
                             store_credentials(&self.storage, &credentials);
                             self.connected.store(true, Ordering::Relaxed);
                             active_spirc = Some(spirc);
@@ -205,6 +218,12 @@ impl AudioProvider for SpotifyProvider {
 
     fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    fn authorize_pairing(&self) -> bool {
+        self.pairing_authorization
+            .authorize_for(PAIRING_AUTHORIZATION_WINDOW);
+        true
     }
 
     fn start<'a>(
