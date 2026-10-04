@@ -5,8 +5,13 @@ use eframe::egui;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    bot::{self, BotStatus, StatusReporter},
-    config::Config,
+    application::{
+        self,
+        config::Settings,
+        status::{AppStatus, StatusReporter},
+    },
+    libs::storage::Storage,
+    providers::spotify,
 };
 
 enum UiCommand {
@@ -26,12 +31,35 @@ enum ControllerEvent {
 
 pub struct BotApp {
     commands: mpsc::UnboundedSender<UiCommand>,
-    status: watch::Receiver<BotStatus>,
+    status: watch::Receiver<AppStatus>,
+    storage: Storage,
+    settings: Settings,
+    discord_token_input: String,
+    discord_token_configured: bool,
+    spotify_paired: bool,
+    settings_feedback: Option<String>,
 }
 
 impl BotApp {
-    fn new(commands: mpsc::UnboundedSender<UiCommand>, status: watch::Receiver<BotStatus>) -> Self {
-        Self { commands, status }
+    fn new(
+        commands: mpsc::UnboundedSender<UiCommand>,
+        status: watch::Receiver<AppStatus>,
+        storage: Storage,
+        settings: Settings,
+        discord_token_configured: bool,
+        spotify_paired: bool,
+        settings_feedback: Option<String>,
+    ) -> Self {
+        Self {
+            commands,
+            status,
+            storage,
+            settings,
+            discord_token_input: String::new(),
+            discord_token_configured,
+            spotify_paired,
+            settings_feedback,
+        }
     }
 
     fn send(&self, command: UiCommand) {
@@ -46,6 +74,74 @@ impl BotApp {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(value).strong().color(color));
             });
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(error) = self.settings.save(&self.storage) {
+            self.settings_feedback = Some(format!("Could not save settings: {error:#}"));
+            return;
+        }
+        if !self.discord_token_input.trim().is_empty() {
+            if let Err(error) =
+                Settings::save_discord_token(&self.storage, &self.discord_token_input)
+            {
+                self.settings_feedback = Some(format!(
+                    "Settings saved, but Discord token could not be saved: {error:#}"
+                ));
+                return;
+            }
+            self.discord_token_input.clear();
+            self.discord_token_configured = true;
+        }
+        self.settings_feedback = Some("Settings saved. Restart the bot to apply changes.".into());
+    }
+
+    fn forget_discord_token(&mut self) {
+        match Settings::delete_discord_token(&self.storage) {
+            Ok(()) => {
+                self.discord_token_configured = std::env::var("DISCORD_TOKEN")
+                    .ok()
+                    .is_some_and(|token| !token.trim().is_empty());
+                self.settings_feedback = Some(if self.discord_token_configured {
+                    "Stored token removed. DISCORD_TOKEN environment fallback is still configured."
+                        .into()
+                } else {
+                    "Stored Discord token removed.".into()
+                });
+            }
+            Err(error) => {
+                self.settings_feedback = Some(format!("Could not remove Discord token: {error:#}"));
+            }
+        }
+    }
+
+    fn forget_spotify_pairing(&mut self) {
+        match spotify::forget_saved_credentials(&self.storage) {
+            Ok(()) => {
+                self.spotify_paired = false;
+                self.settings_feedback = Some(
+                    "Saved Spotify pairing removed. Pair again in Spotify after restarting the bot."
+                        .into(),
+                );
+            }
+            Err(error) => {
+                self.settings_feedback =
+                    Some(format!("Could not remove Spotify pairing: {error:#}"));
+            }
+        }
+    }
+
+    fn refresh_spotify_pairing(&mut self) {
+        match spotify::has_saved_credentials(&self.storage) {
+            Ok(paired) => {
+                self.spotify_paired = paired;
+                self.settings_feedback = Some("Spotify pairing status refreshed.".into());
+            }
+            Err(error) => {
+                self.settings_feedback =
+                    Some(format!("Could not read Spotify pairing status: {error:#}"));
+            }
+        }
     }
 }
 
@@ -72,6 +168,7 @@ impl eframe::App for BotApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
             ui.label("Spotify Connect audio routed to your Discord voice channel.");
             ui.add_space(14.0);
@@ -85,9 +182,9 @@ impl eframe::App for BotApp {
                 );
                 Self::status_card(
                     &mut columns[1],
-                    "SPOTIFY CONNECT",
-                    &status.spotify,
-                    state_color(&status.spotify),
+                    "AUDIO PROVIDER",
+                    &status.provider,
+                    state_color(&status.provider),
                 );
             });
             ui.add_space(8.0);
@@ -127,34 +224,56 @@ impl eframe::App for BotApp {
             }
 
             ui.add_space(10.0);
-            egui::CollapsingHeader::new("Setup")
+            egui::CollapsingHeader::new("Settings")
                 .show(ui, |ui| {
-                    ui.label("Settings are read from .env. Secrets are never shown here.");
-                    ui.add_space(4.0);
-                    ui.label(format!(
-                        "Discord token: {}",
-                        if std::env::var_os("DISCORD_TOKEN").is_some() {
-                            "configured"
-                        } else {
-                            "missing"
+                    ui.label("Changes apply the next time the bot starts.");
+                    ui.add_space(6.0);
+                    ui.label("Discord bot token");
+                    ui.add_sized(
+                        [ui.available_width(), 24.0],
+                        egui::TextEdit::singleline(&mut self.discord_token_input)
+                            .password(true)
+                            .hint_text("Leave blank to keep the saved token"),
+                    );
+                    ui.label(if self.discord_token_configured {
+                        "Token configured (value hidden)"
+                    } else {
+                        "No token configured"
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Save settings").clicked() {
+                            self.save_settings();
                         }
-                    ));
-                    ui.label(format!(
-                        "Guild scope: {}",
-                        std::env::var("DISCORD_GUILD_ID")
-                            .ok()
-                            .filter(|value| !value.trim().is_empty())
-                            .unwrap_or_else(|| "global commands".to_owned())
-                    ));
-                    let controller_count = std::env::var("BOT_CONTROL_USER_IDS")
-                        .map(|value| value.split(',').filter(|id| !id.trim().is_empty()).count())
-                        .unwrap_or_default();
-                    ui.label(format!("Authorized Discord users: {controller_count}"));
-                    ui.label(format!(
-                        "Spotify receiver: {}",
-                        std::env::var("SPOTIFY_DEVICE_NAME")
-                            .unwrap_or_else(|_| "Discord Music Receiver".to_owned())
-                    ));
+                        if ui.button("Forget Discord token").clicked() {
+                            self.forget_discord_token();
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.label("Discord guild ID (blank registers commands globally)");
+                    ui.text_edit_singleline(&mut self.settings.guild_scope);
+                    ui.label("Authorized Discord user IDs (comma-separated)");
+                    ui.text_edit_singleline(&mut self.settings.control_user_ids);
+                    ui.add_space(6.0);
+                    ui.label("Spotify Connect device name");
+                    ui.text_edit_singleline(&mut self.settings.spotify_device_name);
+                    ui.label(if self.spotify_paired {
+                        "Spotify pairing saved securely"
+                    } else {
+                        "Spotify not paired; select the receiver in Spotify to pair"
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Refresh pairing status").clicked() {
+                            self.refresh_spotify_pairing();
+                        }
+                        if ui.button("Forget Spotify pairing").clicked() {
+                            self.forget_spotify_pairing();
+                        }
+                    });
+                    if let Some(message) = &self.settings_feedback {
+                        ui.add_space(4.0);
+                        ui.label(message);
+                    }
                 });
 
             ui.add_space(6.0);
@@ -178,6 +297,7 @@ impl eframe::App for BotApp {
             ui.label(egui::RichText::new(
                 "Choose playlists and control playback in the Spotify app. Use /join and /leave in Discord.",
             ).small().weak());
+            });
         });
     }
 }
@@ -193,9 +313,28 @@ fn state_color(value: &str) -> egui::Color32 {
 }
 
 pub fn launch() -> Result<()> {
+    let storage = Storage::open()?;
+    let settings = Settings::load(&storage);
+    let (discord_token_configured, discord_status_error) =
+        match Settings::has_discord_token(&storage) {
+            Ok(configured) => (configured, None),
+            Err(error) => (
+                false,
+                Some(format!("Could not read Discord token status: {error:#}")),
+            ),
+        };
+    let (spotify_paired, spotify_status_error) = match spotify::has_saved_credentials(&storage) {
+        Ok(paired) => (paired, None),
+        Err(error) => (
+            false,
+            Some(format!("Could not read Spotify pairing status: {error:#}")),
+        ),
+    };
+    let settings_feedback = discord_status_error.or(spotify_status_error);
     let (command_tx, command_rx) = mpsc::unbounded_channel();
-    let (status_tx, status_rx) = watch::channel(BotStatus::default());
+    let (status_tx, status_rx) = watch::channel(AppStatus::default());
     let (thread_result_tx, thread_result_rx) = std_mpsc::channel();
+    let controller_storage = storage.clone();
 
     let controller_thread = thread::Builder::new()
         .name("bot-runtime".to_owned())
@@ -205,7 +344,7 @@ pub fn launch() -> Result<()> {
                     .enable_all()
                     .build()
                     .context("could not start the Tokio runtime")?;
-                runtime.block_on(run_controller(command_rx, status_tx));
+                runtime.block_on(run_controller(command_rx, status_tx, controller_storage));
                 Ok(())
             })();
             let _ = thread_result_tx.send(result);
@@ -221,7 +360,17 @@ pub fn launch() -> Result<()> {
     let ui_result = eframe::run_native(
         "Voice Room Bot",
         options,
-        Box::new(move |_creation_context| Ok(Box::new(BotApp::new(command_tx, status_rx)))),
+        Box::new(move |_creation_context| {
+            Ok(Box::new(BotApp::new(
+                command_tx,
+                status_rx,
+                storage,
+                settings,
+                discord_token_configured,
+                spotify_paired,
+                settings_feedback,
+            )))
+        }),
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()));
 
@@ -241,7 +390,8 @@ pub fn launch() -> Result<()> {
 
 async fn run_controller(
     mut commands: mpsc::UnboundedReceiver<UiCommand>,
-    status_sender: watch::Sender<BotStatus>,
+    status_sender: watch::Sender<AppStatus>,
+    storage: Storage,
 ) {
     let reporter = StatusReporter::new(status_sender);
     let (completion_sender, mut completion_receiver) = mpsc::unbounded_channel();
@@ -260,21 +410,13 @@ async fn run_controller(
                 reporter.set_phase("Starting");
                 reporter.set_error(None);
                 reporter.event("Starting bot");
-                let config = match Config::load() {
-                    Ok(config) => config,
-                    Err(error) => {
-                        reporter.set_phase("Error");
-                        reporter.set_error(Some(format!("{error:#}")));
-                        reporter.event(format!("Configuration error: {error}"));
-                        continue;
-                    }
-                };
-
                 let (shutdown, shutdown_receiver) = watch::channel(false);
                 let reporter = reporter.clone();
                 let completion_sender = completion_sender.clone();
+                let app_storage = storage.clone();
                 let task = tokio::spawn(async move {
-                    let bot_task = tokio::spawn(bot::run(config, shutdown_receiver, reporter));
+                    let bot_task =
+                        tokio::spawn(application::run(app_storage, shutdown_receiver, reporter));
                     let result = match bot_task.await {
                         Ok(result) => result,
                         Err(error) => Err(anyhow::anyhow!("bot task failed: {error}")),

@@ -1,6 +1,7 @@
 use std::{
     future::Future,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,40 +23,46 @@ use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{bot::StatusReporter, libs::audio::AudioBridge, spotify_sink::SpotifySink};
+use crate::{
+    libs::{audio::AudioBridge, storage::Storage},
+    utils::{
+        formatting::format_duration,
+        timing::{future_or_shutdown, wait_for_optional_task},
+    },
+};
 
-pub struct SpotifyReceiver {
+use super::{AudioProvider, ProviderEvent};
+
+mod sink;
+use self::sink::SpotifySink;
+
+const CREDENTIAL_NAMESPACE: &str = "VoiceRoomBot";
+const CREDENTIAL_KEY: &str = "Spotify Connect";
+
+pub struct SpotifyProvider {
     device_name: String,
-    audio_bridge: Arc<AudioBridge>,
-    seek_sender: UnboundedSender<()>,
+    storage: Storage,
     connected: Arc<AtomicBool>,
-    reporter: StatusReporter,
 }
 
-impl SpotifyReceiver {
-    pub fn new(
-        device_name: String,
-        audio_bridge: Arc<AudioBridge>,
-        seek_sender: UnboundedSender<()>,
-        reporter: StatusReporter,
-    ) -> Self {
+impl SpotifyProvider {
+    pub fn new(device_name: String, storage: Storage) -> Self {
         Self {
             device_name,
-            audio_bridge,
-            seek_sender,
+            storage,
             connected: Arc::new(AtomicBool::new(false)),
-            reporter,
         }
-    }
-
-    pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
     }
 
     /// Advertise a Spotify Connect device and start a player when the Spotify
     /// app transfers credentials to it. On first use, select the named device
     /// in Spotify while the phone and bot are on the same LAN.
-    pub async fn start(&self, shutdown: &mut watch::Receiver<bool>) -> Result<()> {
+    async fn run_inner(
+        &self,
+        audio_bridge: Arc<AudioBridge>,
+        events: UnboundedSender<ProviderEvent>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
         self.connected.store(false, Ordering::Relaxed);
         if *shutdown.borrow() {
             return Ok(());
@@ -87,17 +94,16 @@ impl SpotifyReceiver {
         let mut active_spirc: Option<Spirc> = None;
         let mut active_task: Option<JoinHandle<()>> = None;
 
-        if let Some(credentials) = load_saved_credentials() {
+        if let Some(credentials) = load_saved_credentials(&self.storage) {
             let mut startup_shutdown = shutdown.clone();
-            let started = start_spirc_or_shutdown(
+            let started = future_or_shutdown(
                 start_spirc(
                     credentials,
                     session_config.clone(),
                     cache.clone(),
-                    self.audio_bridge.clone(),
-                    self.seek_sender.clone(),
+                    audio_bridge.clone(),
+                    events.clone(),
                     self.device_name.clone(),
-                    self.reporter.clone(),
                 ),
                 &mut startup_shutdown,
             )
@@ -123,7 +129,7 @@ impl SpotifyReceiver {
                 credential = discovery.next() => {
                     let Some(credentials) = credential else {
                         self.connected.store(false, Ordering::Relaxed);
-                        self.audio_bridge.flush();
+                        audio_bridge.flush();
                         if let Some(spirc) = active_spirc.take() {
                             let _ = spirc.shutdown();
                         }
@@ -134,7 +140,7 @@ impl SpotifyReceiver {
                     };
 
                     self.connected.store(false, Ordering::Relaxed);
-                    self.audio_bridge.flush();
+                    audio_bridge.flush();
                     if let Some(spirc) = active_spirc.take()
                         && let Err(err) = spirc.shutdown()
                     {
@@ -145,15 +151,14 @@ impl SpotifyReceiver {
                     }
 
                     let mut startup_shutdown = shutdown.clone();
-                    let started = start_spirc_or_shutdown(
+                    let started = future_or_shutdown(
                         start_spirc(
                             credentials.clone(),
                             session_config.clone(),
                             cache.clone(),
-                            self.audio_bridge.clone(),
-                            self.seek_sender.clone(),
+                            audio_bridge.clone(),
+                            events.clone(),
                             self.device_name.clone(),
-                            self.reporter.clone(),
                         ),
                         &mut startup_shutdown,
                     )
@@ -163,7 +168,7 @@ impl SpotifyReceiver {
                     };
                     match started {
                         Ok((spirc, task)) => {
-                            store_credentials(&credentials);
+                            store_credentials(&self.storage, &credentials);
                             self.connected.store(true, Ordering::Relaxed);
                             active_spirc = Some(spirc);
                             active_task = Some(tokio::spawn(task));
@@ -172,12 +177,12 @@ impl SpotifyReceiver {
                         Err(err) => warn!(%err, "Spotify pairing failed; select the device again to retry"),
                     }
                 }
-                result = wait_for_task(&mut active_task) => {
+                result = wait_for_optional_task(&mut active_task) => {
                     self.connected.store(false, Ordering::Relaxed);
                     // Keep the Songbird reader attached across receiver restarts.
                     // It returns silence during the outage and accepts PCM from
                     // the next player without requiring another /join.
-                    self.audio_bridge.flush();
+                    audio_bridge.flush();
                     active_task = None;
                     active_spirc = None;
                     if let Err(err) = result {
@@ -189,7 +194,7 @@ impl SpotifyReceiver {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow_and_update() {
                         self.connected.store(false, Ordering::Relaxed);
-                        self.audio_bridge.flush();
+                        audio_bridge.flush();
                         if let Some(spirc) = active_spirc.take()
                             && let Err(err) = spirc.shutdown()
                         {
@@ -206,84 +211,69 @@ impl SpotifyReceiver {
     }
 }
 
-async fn start_spirc_or_shutdown<T>(
-    startup: impl Future<Output = T>,
-    shutdown: &mut watch::Receiver<bool>,
-) -> Option<T> {
-    tokio::pin!(startup);
-    loop {
-        if *shutdown.borrow() {
-            return None;
-        }
-        tokio::select! {
-            result = &mut startup => return Some(result),
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow_and_update() {
-                    return None;
-                }
-            }
-        }
+impl AudioProvider for SpotifyProvider {
+    fn name(&self) -> &'static str {
+        "Spotify Connect"
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    fn start<'a>(
+        &'a self,
+        audio_bridge: Arc<AudioBridge>,
+        events: UnboundedSender<ProviderEvent>,
+        shutdown: &'a mut watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.run_inner(audio_bridge, events, shutdown))
     }
 }
 
-#[cfg(windows)]
-fn load_saved_credentials() -> Option<Credentials> {
-    use keyring::{Entry, Error as KeyringError};
-
-    let entry = match Entry::new("VoiceRoomBot", "Spotify Connect") {
-        Ok(entry) => entry,
-        Err(err) => {
-            warn!(%err, "Windows Credential Manager is unavailable; Spotify will require pairing this run");
-            return None;
-        }
-    };
-    match entry.get_password() {
-        Ok(value) => match serde_json::from_str(&value) {
+fn load_saved_credentials(storage: &Storage) -> Option<Credentials> {
+    match storage.get_secret(CREDENTIAL_NAMESPACE, CREDENTIAL_KEY) {
+        Ok(Some(value)) => match serde_json::from_str(&value) {
             Ok(credentials) => Some(credentials),
             Err(err) => {
                 warn!(%err, "Saved Spotify credentials are invalid; pair the receiver again");
                 None
             }
         },
-        Err(KeyringError::NoEntry) => None,
+        Ok(None) => None,
         Err(err) => {
-            warn!(%err, "Could not read Spotify credentials from Windows Credential Manager");
+            warn!(%err, "Could not read saved Spotify credentials; pair the receiver again");
             None
         }
     }
 }
 
-#[cfg(not(windows))]
-fn load_saved_credentials() -> Option<Credentials> {
-    None
+pub fn has_saved_credentials(storage: &Storage) -> Result<bool> {
+    Ok(storage
+        .get_secret(CREDENTIAL_NAMESPACE, CREDENTIAL_KEY)?
+        .is_some())
 }
 
-#[cfg(windows)]
-fn store_credentials(credentials: &Credentials) {
-    use keyring::Entry;
+pub fn forget_saved_credentials(storage: &Storage) -> Result<()> {
+    storage.delete_secret(CREDENTIAL_NAMESPACE, CREDENTIAL_KEY)
+}
 
+fn store_credentials(storage: &Storage, credentials: &Credentials) {
     let result = (|| -> Result<()> {
-        let entry = Entry::new("VoiceRoomBot", "Spotify Connect")?;
         let serialized = serde_json::to_string(credentials)?;
-        entry.set_password(&serialized)?;
-        Ok(())
+        storage.set_secret(CREDENTIAL_NAMESPACE, CREDENTIAL_KEY, &serialized)
     })();
     if let Err(err) = result {
-        warn!(%err, "Could not persist Spotify credentials in Windows Credential Manager");
+        warn!(%err, "Could not persist Spotify credentials in the credential store");
     }
 }
-
-#[cfg(not(windows))]
-fn store_credentials(_credentials: &Credentials) {}
 
 async fn start_spirc(
     credentials: Credentials,
     session_config: SessionConfig,
     cache: Cache,
     audio_bridge: Arc<AudioBridge>,
-    seek_sender: UnboundedSender<()>,
+    events: UnboundedSender<ProviderEvent>,
     device_name: String,
-    reporter: StatusReporter,
 ) -> Result<(
     Spirc,
     impl std::future::Future<Output = ()> + Send + 'static,
@@ -300,20 +290,20 @@ async fn start_spirc(
     );
     let mut player_events = player.get_player_event_channel();
     let seek_bridge = audio_bridge.clone();
-    let event_reporter = reporter;
+    let provider_events = events;
     tokio::spawn(async move {
         while let Some(event) = player_events.recv().await {
             if let PlayerEvent::Seeked { position_ms, .. } = &event {
                 // Clear queued bridge PCM immediately. The notification also
-                // tells the Discord handler to replace Songbird's reader, which
+                // tells the audio consumer to replace its reader, which
                 // discards any audio already read ahead by its decoder.
                 seek_bridge.flush();
-                let _ = seek_sender.send(());
+                let _ = provider_events.send(ProviderEvent::PlaybackDiscontinuity);
                 info!(position_ms, "Spotify playback seeked");
             }
             if let Some(activity) = playback_event_activity(&event) {
                 info!(%activity, "Spotify playback event");
-                event_reporter.event(activity);
+                let _ = provider_events.send(ProviderEvent::Activity(activity));
             }
         }
     });
@@ -350,21 +340,13 @@ fn playback_event_activity(event: &PlayerEvent) -> Option<String> {
             if *auto_play { "enabled" } else { "disabled" }
         )),
         PlayerEvent::TrackChanged { audio_item } => Some(format!(
-            "Spotify track: {} ({}:{:02})",
+            "Spotify track: {} ({})",
             audio_item.name,
-            audio_item.duration_ms / 60_000,
-            (audio_item.duration_ms / 1000) % 60
+            format_duration(std::time::Duration::from_millis(
+                audio_item.duration_ms as u64
+            ))
         )),
         _ => None,
-    }
-}
-
-async fn wait_for_task(
-    task: &mut Option<JoinHandle<()>>,
-) -> std::result::Result<(), tokio::task::JoinError> {
-    match task.as_mut() {
-        Some(task) => task.await,
-        None => std::future::pending().await,
     }
 }
 

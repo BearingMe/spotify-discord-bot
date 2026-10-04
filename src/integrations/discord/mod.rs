@@ -1,11 +1,7 @@
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex as StdMutex},
-    time::Duration,
-};
+use std::{collections::HashSet, sync::Arc};
 
 use crate::{
-    config::Config, discord_audio::pcm_input, libs::audio::AudioBridge, spotify::SpotifyReceiver,
+    integrations::discord::audio::pcm_input, libs::audio::AudioBridge, providers::AudioProvider,
 };
 use anyhow::{Context as _, Result, bail};
 use serenity::{
@@ -20,8 +16,56 @@ use serenity::{
     prelude::{Client, Context, EventHandler},
 };
 use songbird::SerenityInit;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc::UnboundedSender, watch};
 use tracing::{error, info, warn};
+
+pub mod audio;
+
+pub struct DiscordConfig {
+    token: String,
+    pub guild_scope: Option<u64>,
+    pub control_user_ids: HashSet<u64>,
+}
+
+impl DiscordConfig {
+    pub(crate) fn new(
+        token: String,
+        guild_scope: Option<u64>,
+        control_user_ids: HashSet<u64>,
+    ) -> Self {
+        Self {
+            token,
+            guild_scope,
+            control_user_ids,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscordEvent {
+    Connection(DiscordConnectionState),
+    Activity(String),
+    Voice(String),
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscordConnectionState {
+    Connecting,
+    Connected,
+    Offline,
+    Reconnecting,
+}
+
+struct Handler {
+    config: DiscordConfig,
+    audio_bridge: Arc<AudioBridge>,
+    provider: Arc<dyn AudioProvider>,
+    voice_owner: Arc<Mutex<Option<VoiceOwner>>>,
+    voice_operation: Arc<Mutex<()>>,
+    provider_context: watch::Sender<Option<Context>>,
+    events: UnboundedSender<DiscordEvent>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VoiceOwner {
@@ -29,162 +73,51 @@ struct VoiceOwner {
     channel_id: serenity::all::ChannelId,
 }
 
-struct Handler {
-    config: Config,
-    audio_bridge: Arc<AudioBridge>,
-    spotify_receiver: Arc<SpotifyReceiver>,
-    voice_owner: Arc<Mutex<Option<VoiceOwner>>>,
-    voice_operation: Arc<Mutex<()>>,
-    spotify_seek_receiver: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
-    reporter: StatusReporter,
-}
-
-#[derive(Clone, Debug)]
-pub struct BotStatus {
-    pub phase: String,
-    pub discord: String,
-    pub spotify: String,
-    pub voice: String,
-    pub error: Option<String>,
-    pub activity: VecDeque<String>,
-}
-
-impl Default for BotStatus {
-    fn default() -> Self {
-        Self {
-            phase: "Stopped".to_owned(),
-            discord: "Offline".to_owned(),
-            spotify: "Stopped".to_owned(),
-            voice: "Not connected".to_owned(),
-            error: None,
-            activity: VecDeque::new(),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct StatusReporter {
-    state: Arc<StdMutex<BotStatus>>,
-    sender: watch::Sender<BotStatus>,
-}
-
-impl StatusReporter {
-    pub fn new(sender: watch::Sender<BotStatus>) -> Self {
-        let initial = BotStatus::default();
-        sender.send_replace(initial.clone());
-        let state = Arc::new(StdMutex::new(initial));
-        Self { state, sender }
-    }
-
-    fn update(&self, update: impl FnOnce(&mut BotStatus)) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        update(&mut state);
-        self.sender.send_replace(state.clone());
-    }
-
-    pub fn set_phase(&self, phase: impl Into<String>) {
-        let phase = phase.into();
-        self.update(|status| status.phase = phase);
-    }
-
-    pub fn set_error(&self, error: Option<String>) {
-        self.update(|status| status.error = error);
-    }
-
-    pub fn event(&self, message: impl Into<String>) {
-        let message = message.into();
-        self.update(|status| {
-            status.activity.push_back(message);
-            while status.activity.len() > 8 {
-                status.activity.pop_front();
-            }
-        });
-    }
-
-    fn set_discord(&self, discord: impl Into<String>) {
-        let discord = discord.into();
-        self.update(|status| status.discord = discord);
-    }
-
-    fn set_spotify(&self, spotify: impl Into<String>) {
-        let spotify = spotify.into();
-        self.update(|status| status.spotify = spotify);
-    }
-
-    fn set_voice(&self, voice: impl Into<String>) {
-        let voice = voice.into();
-        self.update(|status| status.voice = voice);
-    }
+fn emit_activity(events: &UnboundedSender<DiscordEvent>, message: impl Into<String>) {
+    let _ = events.send(DiscordEvent::Activity(message.into()));
 }
 
 pub async fn run(
-    config: Config,
+    config: DiscordConfig,
+    audio_bridge: Arc<AudioBridge>,
+    provider: Arc<dyn AudioProvider>,
     mut shutdown: watch::Receiver<bool>,
-    reporter: StatusReporter,
+    discontinuities: watch::Receiver<u64>,
+    events: UnboundedSender<DiscordEvent>,
 ) -> Result<()> {
-    reporter.set_phase("Starting");
-    reporter.set_error(None);
-    reporter.set_discord("Connecting");
-    reporter.set_spotify("Starting");
-    reporter.set_voice("Not connected");
-    let audio_bridge = Arc::new(AudioBridge::new());
-    let (spotify_seek_sender, spotify_seek_receiver) = tokio::sync::mpsc::unbounded_channel();
-    let spotify_receiver = Arc::new(SpotifyReceiver::new(
-        config.spotify_device_name.clone(),
-        audio_bridge.clone(),
-        spotify_seek_sender,
-        reporter.clone(),
-    ));
+    let voice_owner = Arc::new(Mutex::new(None));
+    let (provider_context_sender, provider_context_receiver) = watch::channel(None::<Context>);
+
+    let _ = events.send(DiscordEvent::Connection(DiscordConnectionState::Connecting));
 
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
-    let mut client = Client::builder(&config.discord_token, intents)
+    let mut client = Client::builder(&config.token, intents)
         .event_handler(Handler {
             config,
-            audio_bridge,
-            spotify_receiver: spotify_receiver.clone(),
-            voice_owner: Arc::new(Mutex::new(None)),
+            audio_bridge: audio_bridge.clone(),
+            provider: provider.clone(),
+            voice_owner: voice_owner.clone(),
             voice_operation: Arc::new(Mutex::new(())),
-            spotify_seek_receiver: Mutex::new(Some(spotify_seek_receiver)),
-            reporter: reporter.clone(),
+            provider_context: provider_context_sender,
+            events: events.clone(),
         })
         .register_songbird()
         .await
         .context("could not create the Discord client")?;
 
-    let (spotify_shutdown_tx, spotify_shutdown_rx) = watch::channel(false);
-    let receiver_task = spotify_receiver.clone();
-    let receiver_reporter = reporter.clone();
-    let spotify_task = tokio::spawn(async move {
-        let mut spotify_shutdown_rx = spotify_shutdown_rx;
-        loop {
-            if *spotify_shutdown_rx.borrow() {
-                break;
-            }
-            if let Err(err) = receiver_task.start(&mut spotify_shutdown_rx).await {
-                if *spotify_shutdown_rx.borrow() {
-                    break;
-                }
-                error!(%err, "Spotify Connect receiver stopped; retrying in 10 seconds");
-                receiver_reporter.event(format!("Spotify receiver retrying: {err}"));
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => {},
-                    changed = spotify_shutdown_rx.changed() => {
-                        if changed.is_err() || *spotify_shutdown_rx.borrow_and_update() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
+    let (route_stop_tx, route_stop_rx) = watch::channel(false);
+    let discontinuity_task = tokio::spawn(route_discontinuities(
+        discontinuities,
+        provider_context_receiver,
+        audio_bridge,
+        voice_owner,
+        shutdown.clone(),
+        route_stop_rx,
+    ));
 
-    info!("Starting Discord voice bot with Spotify Connect receiver");
+    info!("Starting Discord client");
     let shard_manager = client.shard_manager.clone();
     let mut client_start = Box::pin(client.start());
-    let mut status_tick = tokio::time::interval(Duration::from_millis(500));
     let result = loop {
         tokio::select! {
             result = &mut client_start => {
@@ -192,56 +125,37 @@ pub async fn run(
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow_and_update() {
-                    reporter.set_phase("Stopping");
-                    spotify_shutdown_tx.send_replace(true);
                     shard_manager.shutdown_all().await;
                     break client_start.await.context("Discord client stopped unexpectedly");
                 }
             }
-            _ = status_tick.tick() => {
-                reporter.set_spotify(if spotify_receiver.is_connected() {
-                    "Connected"
-                } else {
-                    "Waiting for Spotify app"
-                });
-            }
         }
     };
 
-    spotify_shutdown_tx.send_replace(true);
-    let _ = spotify_task.await;
-    reporter.set_discord("Offline");
-    reporter.set_spotify("Stopped");
-    reporter.set_voice("Not connected");
-    match result {
-        Ok(()) => {
-            reporter.set_phase("Stopped");
-            reporter.event("Bot stopped");
-            Ok(())
-        }
-        Err(err) => {
-            reporter.set_phase("Error");
-            reporter.set_error(Some(format!("{err:#}")));
-            reporter.event(format!("Bot error: {err}"));
-            Err(err)
-        }
-    }
+    route_stop_tx.send_replace(true);
+    let _ = discontinuity_task.await;
+    let _ = events.send(DiscordEvent::Connection(DiscordConnectionState::Offline));
+    result
 }
 
 #[async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
+        self.provider_context.send_replace(Some(ctx.clone()));
         info!(user = %ready.user.name, "Connected to Discord");
-        self.reporter.set_phase("Running");
-        self.reporter.set_discord("Connected");
-        self.reporter
-            .event(format!("Connected to Discord as {}", ready.user.name));
+        let _ = self
+            .events
+            .send(DiscordEvent::Connection(DiscordConnectionState::Connected));
+        emit_activity(
+            &self.events,
+            format!("Connected to Discord as {}", ready.user.name),
+        );
 
         let commands = vec![
             CreateCommand::new("join")
-                .description("Join your voice channel and play the Spotify Connect receiver"),
+                .description("Join your voice channel and play the configured audio provider"),
             CreateCommand::new("leave").description("Stop audio and leave the voice channel"),
-            CreateCommand::new("status").description("Show Spotify and voice connection status"),
+            CreateCommand::new("status").description("Show provider and voice connection status"),
         ];
 
         let result = if let Some(guild_id) = self.config.guild_scope {
@@ -254,53 +168,25 @@ impl EventHandler for Handler {
 
         if let Err(err) = result {
             error!(%err, "Failed to register slash commands");
+            let _ = self.events.send(DiscordEvent::Error(format!(
+                "Failed to register slash commands: {err}"
+            )));
         }
-
-        let Some(mut seek_receiver) = self.spotify_seek_receiver.lock().await.take() else {
-            return;
-        };
-        let ctx = ctx.clone();
-        let audio_bridge = self.audio_bridge.clone();
-        let voice_owner = self.voice_owner.clone();
-        tokio::spawn(async move {
-            while seek_receiver.recv().await.is_some() {
-                // Coalesce rapid seek/scrub events into one source replacement.
-                while seek_receiver.try_recv().is_ok() {}
-
-                let Some(owner) = *voice_owner.lock().await else {
-                    continue;
-                };
-                if !audio_bridge.is_attached() {
-                    continue;
-                }
-
-                let Some(manager) = songbird::get(&ctx).await else {
-                    continue;
-                };
-                if active_channel(&manager, owner.guild_id).await != Some(owner.channel_id) {
-                    continue;
-                }
-                let Some(call) = manager.get(owner.guild_id) else {
-                    continue;
-                };
-
-                // Replacing the whole input also discards any stale bytes that
-                // Songbird's decoder had already read beyond the bridge queue.
-                let reader = audio_bridge.attach();
-                let input = pcm_input(reader);
-                call.lock().await.play_only_input(input);
-            }
-        });
     }
 
     async fn shard_stage_update(&self, _ctx: Context, event: ShardStageUpdateEvent) {
-        let (label, activity) = match event.new {
-            ConnectionStage::Connected => ("Connected", "Discord connection restored"),
-            ConnectionStage::Disconnected => ("Offline", "Discord disconnected"),
-            _ => ("Reconnecting", "Discord reconnecting"),
+        let (state, activity) = match event.new {
+            ConnectionStage::Connected => (
+                DiscordConnectionState::Connected,
+                "Discord connection restored",
+            ),
+            ConnectionStage::Disconnected => {
+                (DiscordConnectionState::Offline, "Discord disconnected")
+            }
+            _ => (DiscordConnectionState::Reconnecting, "Discord reconnecting"),
         };
-        self.reporter.set_discord(label);
-        self.reporter.event(activity);
+        let _ = self.events.send(DiscordEvent::Connection(state));
+        emit_activity(&self.events, activity);
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
@@ -334,10 +220,13 @@ impl EventHandler for Handler {
         };
 
         info!(guild_id = %guild_id, channel_id = ?new.channel_id, "Discord bot voice-state update received");
-        self.reporter.event(match new.channel_id {
-            Some(channel_id) => format!("Discord placed bot in channel {channel_id}"),
-            None => "Discord reports bot left voice".to_owned(),
-        });
+        emit_activity(
+            &self.events,
+            match new.channel_id {
+                Some(channel_id) => format!("Discord placed bot in channel {channel_id}"),
+                None => "Discord reports bot left voice".to_owned(),
+            },
+        );
 
         let cleared_owner = {
             let mut owner = self.voice_owner.lock().await;
@@ -354,8 +243,10 @@ impl EventHandler for Handler {
 
         if let Some(previous) = cleared_owner {
             self.audio_bridge.detach();
-            self.reporter.set_voice("Not connected");
-            self.reporter.event("Bot left its voice channel");
+            let _ = self
+                .events
+                .send(DiscordEvent::Voice("Not connected".to_owned()));
+            emit_activity(&self.events, "Bot left its voice channel");
             warn!(%guild_id, old_channel_id = %previous.channel_id, new_channel_id = ?new.channel_id, "Bot left or was moved from its managed voice channel");
 
             if let Some(manager) = songbird::get(&ctx).await {
@@ -379,8 +270,90 @@ impl EventHandler for Handler {
     ) {
         // Never log the voice token or endpoint; only record whether Discord supplied them.
         info!(guild_id = ?event.guild_id, endpoint_received = event.endpoint.is_some(), "Discord voice-server update received");
-        self.reporter.event("Discord voice-server update received");
+        emit_activity(&self.events, "Discord voice-server update received");
     }
+}
+
+async fn route_discontinuities(
+    mut discontinuities: watch::Receiver<u64>,
+    mut context: watch::Receiver<Option<Context>>,
+    audio_bridge: Arc<AudioBridge>,
+    voice_owner: Arc<Mutex<Option<VoiceOwner>>>,
+    mut shutdown: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut context_sender_closed = false;
+    let mut discontinuities_closed = false;
+    let mut last_generation = *discontinuities.borrow_and_update();
+    let mut pending_discontinuity = last_generation != 0;
+
+    loop {
+        if pending_discontinuity {
+            let ready_context = context.borrow_and_update().clone();
+            if let Some(ready_context) = ready_context {
+                pending_discontinuity = false;
+                replace_provider_audio(&ready_context, &audio_bridge, &voice_owner).await;
+                continue;
+            }
+        }
+
+        tokio::select! {
+            changed = discontinuities.changed(), if !discontinuities_closed => {
+                if changed.is_err() {
+                    discontinuities_closed = true;
+                } else {
+                    let generation = *discontinuities.borrow_and_update();
+                    if generation != last_generation {
+                        last_generation = generation;
+                        pending_discontinuity = true;
+                    }
+                }
+            }
+            changed = context.changed(), if pending_discontinuity && !context_sender_closed => {
+                if changed.is_err() {
+                    context_sender_closed = true;
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return;
+                }
+            }
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow_and_update() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn replace_provider_audio(
+    context: &Context,
+    audio_bridge: &Arc<AudioBridge>,
+    voice_owner: &Mutex<Option<VoiceOwner>>,
+) {
+    let Some(owner) = *voice_owner.lock().await else {
+        return;
+    };
+    if !audio_bridge.is_attached() {
+        return;
+    }
+
+    let Some(manager) = songbird::get(context).await else {
+        return;
+    };
+    if active_channel(&manager, owner.guild_id).await != Some(owner.channel_id) {
+        return;
+    }
+    let Some(call) = manager.get(owner.guild_id) else {
+        return;
+    };
+
+    // Replacing the whole input discards bytes already read by Songbird's decoder.
+    let reader = audio_bridge.attach();
+    let input = pcm_input(reader);
+    call.lock().await.play_only_input(input);
 }
 
 async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
@@ -393,9 +366,10 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
         Ok(channel) => channel,
         Err(reason) => {
             warn!(guild_id = ?command.guild_id, user_id = %command.user.id, %reason, "Could not resolve /join caller's voice channel");
-            handler
-                .reporter
-                .event(format!("/join could not read caller voice state: {reason}"));
+            emit_activity(
+                &handler.events,
+                format!("/join could not read caller voice state: {reason}"),
+            );
             edit_reply(
                 ctx,
                 command,
@@ -409,17 +383,18 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
         edit_reply(ctx, command, "Voice support is unavailable right now.").await;
         return;
     };
-    let can_speak =
-        match preflight_voice_channel(ctx, guild_id, channel_id, &handler.reporter).await {
-            Ok(can_speak) => can_speak,
-            Err(err) => {
-                handler
-                    .reporter
-                    .event(format!("Voice preflight denied join: {err}"));
-                edit_reply(ctx, command, format!("I can't join that channel: {err:#}")).await;
-                return;
-            }
-        };
+    let can_speak = match preflight_voice_channel(ctx, guild_id, channel_id, &handler.events).await
+    {
+        Ok(can_speak) => can_speak,
+        Err(err) => {
+            emit_activity(
+                &handler.events,
+                format!("Voice preflight denied join: {err}"),
+            );
+            edit_reply(ctx, command, format!("I can't join that channel: {err:#}")).await;
+            return;
+        }
+    };
 
     // Serialize voice commands separately from owner state. Do not hold the
     // owner mutex during Songbird's network handshake or HTTP interaction reply.
@@ -455,9 +430,10 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
     }
 
     info!(%guild_id, caller_id = %command.user.id, %channel_id, "Requesting Discord voice connection");
-    handler.reporter.event(format!(
-        "Requesting Discord voice join for channel {channel_id}"
-    ));
+    emit_activity(
+        &handler.events,
+        format!("Requesting Discord voice join for channel {channel_id}"),
+    );
     match manager.join(guild_id, channel_id).await {
         Ok(call) => {
             handler.audio_bridge.detach();
@@ -468,17 +444,26 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
                 guild_id,
                 channel_id,
             });
-            handler.reporter.set_voice(format!("Channel {channel_id}"));
-            handler
-                .reporter
-                .event(format!("Joined voice channel {channel_id}"));
+            let _ = handler
+                .events
+                .send(DiscordEvent::Voice(format!("Channel {channel_id}")));
+            emit_activity(
+                &handler.events,
+                format!("Joined voice channel {channel_id}"),
+            );
             info!(%guild_id, %channel_id, "Connected to Discord voice channel");
             let status = if can_speak == Some(false) {
-                "I joined, but I don't have Speak permission, so audio will be silent."
-            } else if handler.spotify_receiver.is_connected() {
-                "Spotify is connected. Select the receiver in Spotify to start playback."
+                "I joined, but I don't have Speak permission, so audio will be silent.".to_owned()
+            } else if handler.provider.is_connected() {
+                format!(
+                    "{} is connected. Select it in its app to start playback.",
+                    handler.provider.name()
+                )
             } else {
-                "Joined. Spotify Connect is starting; select the receiver in Spotify after it appears."
+                format!(
+                    "Joined. {} is starting; select it in its app after it appears.",
+                    handler.provider.name()
+                )
             };
             drop(_operation);
             edit_reply(ctx, command, format!("Joined <#{channel_id}>. {status}")).await;
@@ -486,11 +471,10 @@ async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Han
         Err(err) => {
             let gateway_response_timeout = err.should_leave_server();
             warn!(%err, %guild_id, %channel_id, gateway_response_timeout, "Discord voice connection failed");
-            handler
-                .reporter
-                .event(format!("Discord voice join failed: {err}"));
+            emit_activity(&handler.events, format!("Discord voice join failed: {err}"));
             if gateway_response_timeout {
-                handler.reporter.event(
+                emit_activity(
+                    &handler.events,
                     "Discord did not return both voice gateway updates; inspect permission and capacity preflight above",
                 );
             }
@@ -559,16 +543,19 @@ async fn leave_command(ctx: &Context, command: &CommandInteraction, handler: &Ha
                     *owner = None;
                 }
             }
-            handler.reporter.set_voice("Not connected");
-            handler.reporter.event("Left voice channel");
+            let _ = handler
+                .events
+                .send(DiscordEvent::Voice("Not connected".to_owned()));
+            emit_activity(&handler.events, "Left voice channel");
             drop(_operation);
             edit_reply(ctx, command, "Stopped audio and left the voice channel.").await;
         }
         Err(err) => {
             warn!(%err, %guild_id, %channel_id, "Discord voice leave failed");
-            handler
-                .reporter
-                .event(format!("Discord voice leave failed: {err}"));
+            emit_activity(
+                &handler.events,
+                format!("Discord voice leave failed: {err}"),
+            );
             drop(_operation);
             edit_reply(ctx, command, format!("Couldn't leave voice channel: {err}")).await;
         }
@@ -589,12 +576,18 @@ async fn status_command(ctx: &Context, command: &CommandInteraction, handler: &H
         Some(channel_id) => format!("Connected to <#{channel_id}>."),
         None => "Not connected to a voice channel.".to_owned(),
     };
-    let spotify_status = if handler.spotify_receiver.is_connected() {
-        "Spotify Connect is authenticated; choose the device in the Spotify app."
+    let provider_status = if handler.provider.is_connected() {
+        format!(
+            "{} is connected; choose its device in the provider app.",
+            handler.provider.name()
+        )
     } else {
-        "Spotify Connect is waiting for the app to select/pair the receiver."
+        format!(
+            "{} is waiting for its app to select or pair the device.",
+            handler.provider.name()
+        )
     };
-    reply(ctx, command, format!("{voice_status} {spotify_status}")).await;
+    reply(ctx, command, format!("{voice_status} {provider_status}")).await;
 }
 
 async fn clear_stale_owner(
@@ -653,14 +646,15 @@ async fn preflight_voice_channel(
     ctx: &Context,
     guild_id: serenity::all::GuildId,
     channel_id: serenity::all::ChannelId,
-    reporter: &StatusReporter,
+    events: &UnboundedSender<DiscordEvent>,
 ) -> Result<Option<bool>> {
     let bot_id = ctx.cache.current_user().id;
     let member = match guild_id.member(&ctx.http, bot_id).await {
         Ok(member) => member,
         Err(err) => {
             warn!(%err, %guild_id, %channel_id, "Cannot fetch bot membership to calculate voice permissions");
-            reporter.event(
+            emit_activity(
+                events,
                 "Could not calculate bot voice permissions; attempting the Discord join anyway",
             );
             return Ok(None);
@@ -669,12 +663,16 @@ async fn preflight_voice_channel(
 
     let Some(guild) = ctx.cache.guild(guild_id) else {
         warn!(%guild_id, %channel_id, "Cannot preflight voice permissions because the server is not cached");
-        reporter.event("Could not inspect voice permissions; attempting the Discord join anyway");
+        emit_activity(
+            events,
+            "Could not inspect voice permissions; attempting the Discord join anyway",
+        );
         return Ok(None);
     };
     let Some(channel) = guild.channels.get(&channel_id) else {
         warn!(%guild_id, %channel_id, "Cannot preflight voice permissions because the channel is not cached");
-        reporter.event(
+        emit_activity(
+            events,
             "Could not inspect voice-channel permissions; attempting the Discord join anyway",
         );
         return Ok(None);
@@ -713,16 +711,19 @@ async fn preflight_voice_channel(
             missing.join(" and ")
         );
         warn!(%guild_id, %channel_id, missing_permissions = ?missing, "Bot lacks required voice-channel permissions");
-        reporter.event(format!(
-            "Voice preflight: missing {}",
-            missing.join(" and ")
-        ));
+        emit_activity(
+            events,
+            format!("Voice preflight: missing {}", missing.join(" and ")),
+        );
         bail!("{message}");
     }
 
     if !can_speak {
         warn!(%guild_id, %channel_id, "Bot can connect but lacks Speak permission");
-        reporter.event("Bot lacks Speak permission; voice connection may be silent");
+        emit_activity(
+            events,
+            "Bot lacks Speak permission; voice connection may be silent",
+        );
     }
 
     if voice_channel_is_full(
@@ -736,9 +737,10 @@ async fn preflight_voice_channel(
             "the voice channel appears full ({occupants}/{limit}); free a slot or grant the bot Move Members permission"
         );
         warn!(%guild_id, %channel_id, occupants, limit, "Voice channel appears to be at capacity");
-        reporter.event(format!(
-            "Voice preflight: channel appears full ({occupants}/{limit})"
-        ));
+        emit_activity(
+            events,
+            format!("Voice preflight: channel appears full ({occupants}/{limit})"),
+        );
         bail!("{message}");
     }
 
