@@ -4,8 +4,7 @@ use uuid::Uuid;
 use crate::platform::paths;
 
 pub(super) fn data_dir() -> Result<std::path::PathBuf> {
-    let app_data = paths::roaming_app_data_dir()
-        .context("APPDATA is unavailable; the Spotify receiver requires a Windows user profile")?;
+    let app_data = paths::roaming_app_data_dir()?;
     Ok(app_data.join("VoiceRoomBot").join("Spotify"))
 }
 

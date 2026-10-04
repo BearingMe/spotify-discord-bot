@@ -4,13 +4,13 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use anyhow::{Context as _, Result};
 use fs2::FileExt;
 
+use super::{StorageError, StorageResult};
 use crate::platform::credentials;
 
 type SettingsMap = BTreeMap<String, BTreeMap<String, String>>;
@@ -24,21 +24,28 @@ pub struct Storage {
 
 impl Storage {
     /// Open settings stored at an explicit path, creating its parent directory if needed.
-    pub fn open_at(settings_path: impl Into<PathBuf>) -> Result<Self> {
+    pub fn open_at(settings_path: impl Into<PathBuf>) -> StorageResult<Self> {
         let settings_path = settings_path.into();
         if let Some(parent) = settings_path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("could not create settings directory {}", parent.display())
+            std::fs::create_dir_all(parent).map_err(|source| {
+                StorageError::CreateSettingsDirectory {
+                    path: parent.to_path_buf(),
+                    source,
+                }
             })?;
         }
         let settings = match std::fs::read(&settings_path) {
-            Ok(contents) => serde_json::from_slice(&contents).with_context(|| {
-                format!("could not parse settings file {}", settings_path.display())
-            })?,
+            Ok(contents) => {
+                serde_json::from_slice(&contents).map_err(|source| StorageError::ParseSettings {
+                    path: settings_path.clone(),
+                    source,
+                })?
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => SettingsMap::new(),
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("could not read settings file {}", settings_path.display())
+            Err(source) => {
+                return Err(StorageError::ReadSettings {
+                    path: settings_path.clone(),
+                    source,
                 });
             }
         };
@@ -56,7 +63,7 @@ impl Storage {
     }
 
     /// Read a consistent, independent snapshot of the persisted settings.
-    pub fn snapshot(&self) -> Result<Self> {
+    pub fn snapshot(&self) -> StorageResult<Self> {
         let _file_lock = self.lock_settings_file()?;
         let settings = read_settings(&self.settings_path)?;
         Ok(Self {
@@ -65,7 +72,7 @@ impl Storage {
         })
     }
 
-    pub fn set_settings(&self, values: &[(&str, &str, &str)]) -> Result<()> {
+    pub fn set_settings(&self, values: &[(&str, &str, &str)]) -> StorageResult<()> {
         if values.is_empty() {
             return Ok(());
         }
@@ -86,21 +93,21 @@ impl Storage {
 
     /// Read a secret from the operating system's credential store.
     /// `namespace` maps to the credential-store service; `key` maps to its account.
-    pub fn get_secret(&self, namespace: &str, key: &str) -> Result<Option<String>> {
-        credentials::get(namespace, key)
+    pub fn get_secret(&self, namespace: &str, key: &str) -> StorageResult<Option<String>> {
+        credentials::get(namespace, key).map_err(Into::into)
     }
 
-    pub fn set_secret(&self, namespace: &str, key: &str, secret: &str) -> Result<()> {
-        credentials::set(namespace, key, secret)
+    pub fn set_secret(&self, namespace: &str, key: &str, secret: &str) -> StorageResult<()> {
+        credentials::set(namespace, key, secret).map_err(Into::into)
     }
 
-    pub fn delete_secret(&self, namespace: &str, key: &str) -> Result<()> {
-        credentials::delete(namespace, key)
+    pub fn delete_secret(&self, namespace: &str, key: &str) -> StorageResult<()> {
+        credentials::delete(namespace, key).map_err(Into::into)
     }
 
-    fn persist(&self, settings: &SettingsMap) -> Result<()> {
+    fn persist(&self, settings: &SettingsMap) -> StorageResult<()> {
         let contents =
-            serde_json::to_vec_pretty(settings).context("could not serialize settings")?;
+            serde_json::to_vec_pretty(settings).map_err(StorageError::SerializeSettings)?;
         let (temporary_path, mut file) = loop {
             let sequence = NEXT_TEMP_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let temporary_path = self.settings_path.with_extension(format!(
@@ -115,12 +122,10 @@ impl Storage {
             {
                 Ok(file) => break (temporary_path, file),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "could not create temporary settings file {}",
-                            temporary_path.display()
-                        )
+                Err(source) => {
+                    return Err(StorageError::CreateTemporarySettingsFile {
+                        path: temporary_path,
+                        source,
                     });
                 }
             }
@@ -129,25 +134,24 @@ impl Storage {
         if let Err(error) = file.write_all(&contents).and_then(|()| file.sync_all()) {
             drop(file);
             let _ = std::fs::remove_file(&temporary_path);
-            return Err(error).with_context(|| {
-                format!("could not write settings file {}", temporary_path.display())
+            return Err(StorageError::WriteTemporarySettingsFile {
+                path: temporary_path,
+                source: error,
             });
         }
         drop(file);
 
         if let Err(error) = std::fs::rename(&temporary_path, self.settings_path.as_path()) {
             let _ = std::fs::remove_file(&temporary_path);
-            return Err(error).with_context(|| {
-                format!(
-                    "could not replace settings file {}",
-                    self.settings_path.display()
-                )
+            return Err(StorageError::ReplaceSettings {
+                path: self.settings_path.as_path().to_path_buf(),
+                source: error,
             });
         }
         Ok(())
     }
 
-    fn lock_settings_file(&self) -> Result<File> {
+    fn lock_settings_file(&self) -> StorageResult<File> {
         let lock_path = self.settings_path.with_extension("json.lock");
         let file = OpenOptions::new()
             .read(true)
@@ -155,25 +159,32 @@ impl Storage {
             .create(true)
             .truncate(false)
             .open(&lock_path)
-            .with_context(|| format!("could not open settings lock {}", lock_path.display()))?;
-        file.lock_exclusive().with_context(|| {
-            format!(
-                "could not lock settings file {}",
-                self.settings_path.display()
-            )
-        })?;
+            .map_err(|source| StorageError::OpenSettingsLock {
+                path: lock_path,
+                source,
+            })?;
+        file.lock_exclusive()
+            .map_err(|source| StorageError::LockSettings {
+                path: self.settings_path.as_path().to_path_buf(),
+                source,
+            })?;
         Ok(file)
     }
 }
 
-fn read_settings(path: &PathBuf) -> Result<SettingsMap> {
+fn read_settings(path: &Path) -> StorageResult<SettingsMap> {
     match std::fs::read(path) {
-        Ok(contents) => serde_json::from_slice(&contents)
-            .with_context(|| format!("could not parse settings file {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SettingsMap::new()),
-        Err(error) => {
-            Err(error).with_context(|| format!("could not read settings file {}", path.display()))
+        Ok(contents) => {
+            serde_json::from_slice(&contents).map_err(|source| StorageError::ParseSettings {
+                path: path.to_path_buf(),
+                source,
+            })
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SettingsMap::new()),
+        Err(source) => Err(StorageError::ReadSettings {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -249,5 +260,26 @@ mod tests {
             reopened.get_setting("custom", "location").as_deref(),
             Some("preserved")
         );
+    }
+
+    #[rstest]
+    fn malformed_settings_report_a_typed_parse_error(settings_dir: TempDir) {
+        let path = settings_dir.path().join("settings.json");
+        std::fs::write(&path, "not valid json").unwrap();
+
+        let error = match Storage::open_at(path.clone()) {
+            Err(error) => error,
+            Ok(_) => panic!("malformed settings should fail to open"),
+        };
+        match error {
+            StorageError::ParseSettings {
+                path: error_path,
+                source,
+            } => {
+                assert_eq!(error_path, path);
+                assert!(source.is_syntax());
+            }
+            error => panic!("expected settings parse error, got {error:?}"),
+        }
     }
 }

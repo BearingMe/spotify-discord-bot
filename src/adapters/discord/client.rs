@@ -114,7 +114,7 @@ impl EventHandler for Handler {
         };
 
         if let Err(err) = result {
-            error!(%err, "Failed to register slash commands");
+            error!(error = %crate::platform::format_error_chain(&err), "Failed to register slash commands");
             let _ = self.events.send(DiscordEvent::Error(format!(
                 "Failed to register slash commands: {err}"
             )));

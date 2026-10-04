@@ -8,7 +8,7 @@ const SETTINGS_DIRECTORY: &str = "VoiceRoomBot";
 const SETTINGS_FILE: &str = "settings.json";
 
 pub(super) fn open() -> Result<Storage> {
-    Storage::open_at(settings_path()?)
+    Ok(Storage::open_at(settings_path()?)?)
 }
 
 fn settings_path() -> Result<PathBuf> {

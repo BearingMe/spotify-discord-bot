@@ -1,56 +1,75 @@
 #[cfg(windows)]
-use anyhow::Context as _;
-use anyhow::Result;
-#[cfg(not(windows))]
-use anyhow::bail;
+use keyring::Error as KeyringError;
+use thiserror::Error;
 
-pub(crate) fn get(namespace: &str, key: &str) -> Result<Option<String>> {
+#[derive(Debug, Error)]
+pub enum CredentialError {
+    #[cfg(windows)]
+    #[error("could not open credential-store entry")]
+    Open(#[source] KeyringError),
+    #[cfg(windows)]
+    #[error("could not read credential-store entry")]
+    Read(#[source] KeyringError),
+    #[cfg(windows)]
+    #[error("could not write credential-store entry")]
+    Write(#[source] KeyringError),
+    #[cfg(windows)]
+    #[error("could not delete credential-store entry")]
+    Delete(#[source] KeyringError),
+    #[cfg(not(windows))]
+    #[error("secure credential storage is not configured for this platform")]
+    Unsupported,
+}
+
+pub(crate) fn get(
+    namespace: &str,
+    key: &str,
+) -> std::result::Result<Option<String>, CredentialError> {
     #[cfg(windows)]
     {
-        let entry =
-            keyring::Entry::new(namespace, key).context("could not open credential-store entry")?;
+        let entry = keyring::Entry::new(namespace, key).map_err(CredentialError::Open)?;
         return match entry.get_password() {
             Ok(secret) => Ok(Some(secret)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(error).context("could not read credential-store entry"),
+            Err(error) => Err(CredentialError::Read(error)),
         };
     }
     #[cfg(not(windows))]
     {
         let _ = (namespace, key);
-        bail!("secure credential storage is not configured for this platform")
+        Err(CredentialError::Unsupported)
     }
 }
 
-pub(crate) fn set(namespace: &str, key: &str, secret: &str) -> Result<()> {
+pub(crate) fn set(
+    namespace: &str,
+    key: &str,
+    secret: &str,
+) -> std::result::Result<(), CredentialError> {
     #[cfg(windows)]
     {
-        let entry =
-            keyring::Entry::new(namespace, key).context("could not open credential-store entry")?;
-        return entry
-            .set_password(secret)
-            .context("could not write credential-store entry");
+        let entry = keyring::Entry::new(namespace, key).map_err(CredentialError::Open)?;
+        return entry.set_password(secret).map_err(CredentialError::Write);
     }
     #[cfg(not(windows))]
     {
         let _ = (namespace, key, secret);
-        bail!("secure credential storage is not configured for this platform")
+        Err(CredentialError::Unsupported)
     }
 }
 
-pub(crate) fn delete(namespace: &str, key: &str) -> Result<()> {
+pub(crate) fn delete(namespace: &str, key: &str) -> std::result::Result<(), CredentialError> {
     #[cfg(windows)]
     {
-        let entry =
-            keyring::Entry::new(namespace, key).context("could not open credential-store entry")?;
+        let entry = keyring::Entry::new(namespace, key).map_err(CredentialError::Open)?;
         return match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error).context("could not delete credential-store entry"),
+            Err(error) => Err(CredentialError::Delete(error)),
         };
     }
     #[cfg(not(windows))]
     {
         let _ = (namespace, key);
-        bail!("secure credential storage is not configured for this platform")
+        Err(CredentialError::Unsupported)
     }
 }

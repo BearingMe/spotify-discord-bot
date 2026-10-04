@@ -1,16 +1,42 @@
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
 use serenity::{
     all::{ChannelId, CommandInteraction, GuildId, Permissions},
     prelude::Context,
 };
+use thiserror::Error;
 use tokio::sync::{Mutex, mpsc::UnboundedSender, watch};
 use tracing::{info, warn};
 
 use crate::modules::audio::AudioBridge;
 
 use super::{DiscordEvent, audio::pcm_input, emit_activity};
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub(super) enum VoiceError {
+    #[error("interaction is not in a server")]
+    NotInServer,
+    #[error("server is not in the guild cache")]
+    ServerNotCached,
+    #[error("user voice state is not in the guild cache")]
+    UserVoiceStateNotCached,
+    #[error("user is not connected to a voice channel")]
+    UserNotInVoiceChannel,
+    #[error("I'm already serving <#{channel_id}>. Use `/leave` there first.")]
+    AlreadyServingChannel { channel_id: ChannelId },
+    #[error("I'm already in <#{channel_id}>. Use `/leave` there first.")]
+    AlreadyInChannel { channel_id: ChannelId },
+    #[error(
+        "the bot is missing {permissions} permission in that voice channel; ask a server admin to allow it for the bot or its role"
+    )]
+    MissingPermissions { permissions: String },
+    #[error(
+        "the voice channel appears to be at capacity ({occupants}/{limit}); free a slot or grant the bot Move Members permission"
+    )]
+    ChannelFull { occupants: usize, limit: u32 },
+}
+
+type VoiceResult<T> = std::result::Result<T, VoiceError>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VoiceOwner {
@@ -36,8 +62,8 @@ impl VoiceState {
 pub(super) enum JoinOutcome {
     Joined(Option<bool>),
     Unavailable,
-    Conflict(String),
-    PreflightDenied(anyhow::Error),
+    Conflict(VoiceError),
+    PreflightDenied(VoiceError),
     Failed(String),
 }
 
@@ -51,19 +77,19 @@ pub(super) enum LeaveOutcome {
 pub(super) fn caller_voice_channel(
     ctx: &Context,
     command: &CommandInteraction,
-) -> Result<(GuildId, ChannelId), &'static str> {
-    let guild_id = command.guild_id.ok_or("interaction is not in a server")?;
+) -> VoiceResult<(GuildId, ChannelId)> {
+    let guild_id = command.guild_id.ok_or(VoiceError::NotInServer)?;
     let guild = ctx
         .cache
         .guild(guild_id)
-        .ok_or("server is not in the guild cache")?;
+        .ok_or(VoiceError::ServerNotCached)?;
     let voice_state = guild
         .voice_states
         .get(&command.user.id)
-        .ok_or("user voice state is not in the guild cache")?;
+        .ok_or(VoiceError::UserVoiceStateNotCached)?;
     let channel_id = voice_state
         .channel_id
-        .ok_or("user is not connected to a voice channel")?;
+        .ok_or(VoiceError::UserNotInVoiceChannel)?;
     Ok((guild_id, channel_id))
 }
 
@@ -100,16 +126,15 @@ pub(super) async fn join(
                     channel_id,
                 })
         {
-            Some(format!(
-                "I'm already serving <#{}>. Use `/leave` there first.",
-                active.channel_id
-            ))
+            Some(VoiceError::AlreadyServingChannel {
+                channel_id: active.channel_id,
+            })
         } else if let Some(active_channel) = active_channel(&manager, guild_id).await
             && active_channel != channel_id
         {
-            Some(format!(
-                "I'm already in <#{active_channel}>. Use `/leave` there first."
-            ))
+            Some(VoiceError::AlreadyInChannel {
+                channel_id: active_channel,
+            })
         } else {
             None
         }
@@ -140,7 +165,7 @@ pub(super) async fn join(
         }
         Err(err) => {
             let gateway_response_timeout = err.should_leave_server();
-            warn!(%err, %guild_id, %channel_id, gateway_response_timeout, "Discord voice connection failed");
+            warn!(error = %crate::platform::format_error_chain(&err), %guild_id, %channel_id, gateway_response_timeout, "Discord voice connection failed");
             emit_activity(events, format!("Discord voice join failed: {err}"));
             if gateway_response_timeout {
                 emit_activity(
@@ -149,7 +174,7 @@ pub(super) async fn join(
                 );
             }
             if let Err(cleanup_err) = manager.remove(guild_id).await {
-                warn!(%cleanup_err, %guild_id, "Failed to clean up after Discord voice connection failure");
+                warn!(error = %crate::platform::format_error_chain(&cleanup_err), %guild_id, "Failed to clean up after Discord voice connection failure");
             }
             JoinOutcome::Failed(err.to_string())
         }
@@ -198,7 +223,7 @@ pub(super) async fn leave(
             LeaveOutcome::Left
         }
         Err(err) => {
-            warn!(%err, %guild_id, %channel_id, "Discord voice leave failed");
+            warn!(error = %crate::platform::format_error_chain(&err), %guild_id, %channel_id, "Discord voice leave failed");
             emit_activity(events, format!("Discord voice leave failed: {err}"));
             LeaveOutcome::Failed(err.to_string())
         }
@@ -228,7 +253,7 @@ async fn clear_stale_owner(
         if manager.get(active.guild_id).is_some()
             && let Err(err) = manager.remove(active.guild_id).await
         {
-            warn!(%err, guild_id = %active.guild_id, "Failed to remove stale Discord voice connection");
+            warn!(error = %crate::platform::format_error_chain(&err), guild_id = %active.guild_id, "Failed to remove stale Discord voice connection");
         }
         let mut owner = state.owner.lock().await;
         if *owner == Some(active) {
@@ -281,7 +306,7 @@ pub(super) async fn on_bot_voice_state_update(
                 if manager.get(guild_id).is_some()
                     && let Err(err) = manager.remove(guild_id).await
                 {
-                    warn!(%err, %guild_id, "Failed to clean up the old Discord voice connection");
+                    warn!(error = %crate::platform::format_error_chain(&err), %guild_id, "Failed to clean up the old Discord voice connection");
                 }
             });
         }
@@ -375,12 +400,12 @@ async fn preflight_voice_channel(
     guild_id: GuildId,
     channel_id: ChannelId,
     events: &UnboundedSender<DiscordEvent>,
-) -> Result<Option<bool>> {
+) -> VoiceResult<Option<bool>> {
     let bot_id = ctx.cache.current_user().id;
     let member = match guild_id.member(&ctx.http, bot_id).await {
         Ok(member) => member,
         Err(err) => {
-            warn!(%err, %guild_id, %channel_id, "Cannot fetch bot membership to calculate voice permissions");
+            warn!(error = %crate::platform::format_error_chain(&err), %guild_id, %channel_id, "Cannot fetch bot membership to calculate voice permissions");
             emit_activity(
                 events,
                 "Could not calculate bot voice permissions; attempting the Discord join anyway",
@@ -432,18 +457,14 @@ async fn preflight_voice_channel(
         "Calculated bot voice-channel permissions and cached occupancy"
     );
 
-    let missing = missing_join_permissions(can_view_channel, can_connect);
-    if !missing.is_empty() {
-        let message = format!(
-            "the bot is missing {} permission in that voice channel; ask a server admin to allow it for the bot or its role",
-            missing.join(" and ")
-        );
+    if let Some(error) = missing_permissions_error(can_view_channel, can_connect) {
+        let VoiceError::MissingPermissions { permissions } = &error else {
+            unreachable!("missing permission helper returns only a permission error");
+        };
+        let missing = permissions.split(" and ").collect::<Vec<_>>();
         warn!(%guild_id, %channel_id, missing_permissions = ?missing, "Bot lacks required voice-channel permissions");
-        emit_activity(
-            events,
-            format!("Voice preflight: missing {}", missing.join(" and ")),
-        );
-        bail!("{message}");
+        emit_activity(events, format!("Voice preflight: missing {permissions}"));
+        return Err(error);
     }
 
     if !can_speak {
@@ -454,22 +475,21 @@ async fn preflight_voice_channel(
         );
     }
 
-    if voice_channel_is_full(
+    if let Some(error) = channel_full_error(
         occupants,
         user_limit,
         bot_already_in_channel,
         can_move_members,
     ) {
-        let limit = user_limit.expect("checked above");
-        let message = format!(
-            "the voice channel appears full ({occupants}/{limit}); free a slot or grant the bot Move Members permission"
-        );
+        let VoiceError::ChannelFull { occupants, limit } = &error else {
+            unreachable!("capacity helper returns only a full-channel error");
+        };
         warn!(%guild_id, %channel_id, occupants, limit, "Voice channel appears to be at capacity");
         emit_activity(
             events,
             format!("Voice preflight: channel appears full ({occupants}/{limit})"),
         );
-        bail!("{message}");
+        return Err(error);
     }
 
     Ok(Some(can_speak))
@@ -486,6 +506,13 @@ fn missing_join_permissions(can_view_channel: bool, can_connect: bool) -> Vec<&'
     missing
 }
 
+fn missing_permissions_error(can_view_channel: bool, can_connect: bool) -> Option<VoiceError> {
+    let missing = missing_join_permissions(can_view_channel, can_connect);
+    (!missing.is_empty()).then(|| VoiceError::MissingPermissions {
+        permissions: missing.join(" and "),
+    })
+}
+
 fn voice_channel_is_full(
     occupants: usize,
     user_limit: Option<u32>,
@@ -497,6 +524,24 @@ fn voice_channel_is_full(
         && user_limit
             .filter(|limit| *limit > 0)
             .is_some_and(|limit| occupants >= limit as usize)
+}
+
+fn channel_full_error(
+    occupants: usize,
+    user_limit: Option<u32>,
+    bot_already_in_channel: bool,
+    can_move_members: bool,
+) -> Option<VoiceError> {
+    voice_channel_is_full(
+        occupants,
+        user_limit,
+        bot_already_in_channel,
+        can_move_members,
+    )
+    .then(|| VoiceError::ChannelFull {
+        occupants,
+        limit: user_limit.expect("full channels have a positive limit"),
+    })
 }
 
 #[cfg(test)]
@@ -524,6 +569,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn missing_permission_failure_is_typed_and_keeps_the_user_message() {
+        let error = missing_permissions_error(false, false).unwrap();
+        assert_eq!(
+            error,
+            VoiceError::MissingPermissions {
+                permissions: "View Channel and Connect".to_owned()
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "the bot is missing View Channel and Connect permission in that voice channel; ask a server admin to allow it for the bot or its role"
+        );
+    }
+
     #[rstest]
     #[case::at_capacity(5, Some(5), false, false, true)]
     #[case::below_capacity(4, Some(5), false, false, false)]
@@ -546,6 +606,22 @@ mod tests {
                 can_move_members
             ),
             expected_full
+        );
+    }
+
+    #[test]
+    fn full_channel_failure_is_typed_with_capacity_details() {
+        let error = channel_full_error(5, Some(5), false, false).unwrap();
+        assert_eq!(
+            error,
+            VoiceError::ChannelFull {
+                occupants: 5,
+                limit: 5,
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "the voice channel appears to be at capacity (5/5); free a slot or grant the bot Move Members permission"
         );
     }
 }

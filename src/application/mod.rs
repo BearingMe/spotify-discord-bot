@@ -1,8 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use tokio::sync::{mpsc, watch};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     adapters::{
@@ -24,12 +24,25 @@ pub mod ui;
 use self::{config::AppConfig, status::StatusReporter};
 
 pub fn entry() -> Result<()> {
-    crate::platform::initialize();
-    if crate::platform::environment::has_argument("--headless") {
+    let logging_guard = crate::platform::initialize();
+    let headless = crate::platform::environment::has_argument("--headless");
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        mode = if headless { "headless" } else { "gui" },
+        process_id = std::process::id(),
+        log_directory = ?logging_guard.log_directory(),
+        "Starting Voice Room Bot"
+    );
+
+    let result = if headless {
         headless::run()
     } else {
         ui::launch()
+    };
+    if let Err(error) = &result {
+        error!(error = %format!("{error:#}"), "Application exited with an error");
     }
+    result
 }
 
 pub async fn run(
@@ -53,9 +66,10 @@ pub async fn run(
     let config = match AppConfig::load(&storage) {
         Ok(config) => config,
         Err(error) => {
+            let error = anyhow::Error::new(error);
             reporter.set_phase("Error");
             reporter.set_error(Some(format!("{error:#}")));
-            reporter.event(format!("Configuration error: {error}"));
+            reporter.event(format!("Configuration error: {error:#}"));
             return Err(error);
         }
     };
@@ -105,8 +119,8 @@ pub async fn run(
         tokio::select! {
             result = &mut discord_task => {
                 break match result {
-                    Ok(result) => result,
-                    Err(error) => Err(anyhow::anyhow!("Discord integration task failed: {error}")),
+                    Ok(result) => result.context("Discord integration task failed"),
+                    Err(error) => Err(task_join_error("Discord integration task failed", error)),
                 };
             }
             changed = shutdown.changed() => {
@@ -130,19 +144,20 @@ pub async fn run(
 
     provider_shutdown_sender.send_replace(true);
     if let Err(error) = provider_task.await {
+        let error = task_join_error("audio provider task failed", error);
         if result.is_ok() {
-            result = Err(anyhow::anyhow!("audio provider task failed: {error}"));
+            result = Err(error);
         } else {
-            warn!(%error, "Audio provider task failed during shutdown");
+            warn!(error = %format!("{error:#}"), "Audio provider task failed during shutdown");
         }
     }
 
     forwarder_stop_sender.send_replace(true);
     if let Err(error) = provider_forwarder.await {
-        warn!(%error, "Provider event forwarder failed");
+        warn!(error = %crate::platform::format_error_chain(&error), "Provider event forwarder failed");
     }
     if let Err(error) = discord_forwarder.await {
-        warn!(%error, "Discord event forwarder failed");
+        warn!(error = %crate::platform::format_error_chain(&error), "Discord event forwarder failed");
     }
 
     reporter.set_discord("Offline");
@@ -158,7 +173,7 @@ pub async fn run(
         Err(error) => {
             reporter.set_phase("Error");
             reporter.set_error(Some(format!("{error:#}")));
-            reporter.event(format!("Bot error: {error}"));
+            reporter.event(format!("Bot error: {error:#}"));
             Err(error)
         }
     }
@@ -170,9 +185,13 @@ async fn stop_provider_and_wait_for_discord(
 ) -> Result<()> {
     provider_shutdown.send_replace(true);
     match discord_task.await {
-        Ok(result) => result,
-        Err(error) => Err(anyhow::anyhow!("Discord integration task failed: {error}")),
+        Ok(result) => result.context("Discord integration task failed"),
+        Err(error) => Err(task_join_error("Discord integration task failed", error)),
     }
+}
+
+fn task_join_error(context: &'static str, error: tokio::task::JoinError) -> anyhow::Error {
+    anyhow::Error::new(error).context(context)
 }
 
 async fn run_provider(
@@ -194,8 +213,8 @@ async fn run_provider(
                 break;
             }
             let provider_name = provider.name();
-            error!(%error, provider = provider_name, "Audio provider stopped; retrying in 10 seconds");
-            reporter.event(format!("{provider_name} retrying: {error}"));
+            error!(error = %format!("{error:#}"), provider = provider_name, "Audio provider stopped; retrying in 10 seconds");
+            reporter.event(format!("{provider_name} retrying: {error:#}"));
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(10)) => {},
                 changed = shutdown.changed() => {
@@ -273,6 +292,16 @@ async fn forward_discord_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn task_join_context_retains_the_join_error_as_source() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let error = task_join_error("worker failed", task.await.unwrap_err());
+
+        assert_eq!(error.to_string(), "worker failed");
+        assert_eq!(error.chain().count(), 2);
+    }
 
     #[tokio::test]
     async fn provider_shutdown_precedes_discord_completion() {

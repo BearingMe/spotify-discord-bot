@@ -14,8 +14,8 @@ use super::{
 };
 
 pub(super) async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
-    if command.defer_ephemeral(&ctx.http).await.is_err() {
-        warn!("Failed to acknowledge /join interaction");
+    if let Err(error) = command.defer_ephemeral(&ctx.http).await {
+        warn!(error = %format_interaction_error_chain(&error, &command.token), "Failed to acknowledge /join interaction");
         return;
     }
 
@@ -51,7 +51,7 @@ pub(super) async fn join_command(ctx: &Context, command: &CommandInteraction, ha
         JoinOutcome::Unavailable => {
             edit_reply(ctx, command, "Voice support is unavailable right now.").await;
         }
-        JoinOutcome::Conflict(message) => edit_reply(ctx, command, message).await,
+        JoinOutcome::Conflict(error) => edit_reply(ctx, command, error.to_string()).await,
         JoinOutcome::PreflightDenied(error) => {
             edit_reply(
                 ctx,
@@ -88,8 +88,8 @@ pub(super) async fn join_command(ctx: &Context, command: &CommandInteraction, ha
 }
 
 pub(super) async fn leave_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
-    if command.defer_ephemeral(&ctx.http).await.is_err() {
-        warn!("Failed to acknowledge /leave interaction");
+    if let Err(error) = command.defer_ephemeral(&ctx.http).await {
+        warn!(error = %format_interaction_error_chain(&error, &command.token), "Failed to acknowledge /leave interaction");
         return;
     }
 
@@ -182,7 +182,7 @@ pub(super) async fn reply(ctx: &Context, command: &CommandInteraction, content: 
         )
         .await
     {
-        warn!(%err, "Failed to send slash-command response");
+        warn!(error = %format_interaction_error_chain(&err, &command.token), "Failed to send slash-command response");
     }
 }
 
@@ -191,6 +191,60 @@ async fn edit_reply(ctx: &Context, command: &CommandInteraction, content: impl I
         .edit_response(&ctx.http, EditInteractionResponse::new().content(content))
         .await
     {
-        warn!(%err, "Failed to update slash-command response");
+        warn!(error = %format_interaction_error_chain(&err, &command.token), "Failed to update slash-command response");
+    }
+}
+
+fn format_interaction_error_chain(
+    error: &(dyn std::error::Error + 'static),
+    interaction_token: &str,
+) -> String {
+    let chain = crate::platform::format_error_chain(error);
+    if interaction_token.is_empty() {
+        chain
+    } else {
+        chain.replace(interaction_token, "[REDACTED]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+
+    use super::format_interaction_error_chain;
+
+    #[derive(Debug)]
+    struct FakeTransportError(String);
+
+    impl fmt::Display for FakeTransportError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for FakeTransportError {}
+
+    #[test]
+    fn interaction_error_chain_redacts_token_and_keeps_transport_details() {
+        let token = "fake-interaction-token";
+        let error = FakeTransportError(format!(
+            "request to https://discord.com/api/v10/interactions/123/{token}/callback timed out"
+        ));
+
+        let formatted = format_interaction_error_chain(&error, token);
+
+        assert!(!formatted.contains(token));
+        assert!(formatted.contains("[REDACTED]"));
+        assert!(formatted.contains("timed out"));
+    }
+
+    #[test]
+    fn empty_interaction_token_does_not_modify_error_message() {
+        let error = FakeTransportError("HTTP request failed".to_owned());
+
+        assert_eq!(
+            format_interaction_error_chain(&error, ""),
+            "HTTP request failed"
+        );
     }
 }

@@ -8,7 +8,7 @@ use crate::{
     adapters::spotify,
     application::{
         self,
-        config::Settings,
+        config::{ConfigError, Settings},
         status::{AppStatus, StatusReporter},
     },
     modules::storage::Storage,
@@ -79,7 +79,10 @@ impl BotApp {
 
     fn save_settings(&mut self) {
         if let Err(error) = self.settings.save(&self.storage) {
-            self.settings_feedback = Some(format!("Could not save settings: {error:#}"));
+            self.settings_feedback = Some(format!(
+                "Could not save settings: {}",
+                format_config_error(error)
+            ));
             return;
         }
         if !self.discord_token_input.trim().is_empty() {
@@ -87,7 +90,8 @@ impl BotApp {
                 Settings::save_discord_token(&self.storage, &self.discord_token_input)
             {
                 self.settings_feedback = Some(format!(
-                    "Settings saved, but Discord token could not be saved: {error:#}"
+                    "Settings saved, but Discord token could not be saved: {}",
+                    format_config_error(error)
                 ));
                 return;
             }
@@ -109,7 +113,10 @@ impl BotApp {
                 });
             }
             Err(error) => {
-                self.settings_feedback = Some(format!("Could not remove Discord token: {error:#}"));
+                self.settings_feedback = Some(format!(
+                    "Could not remove Discord token: {}",
+                    format_config_error(error)
+                ));
             }
         }
     }
@@ -311,6 +318,29 @@ fn state_color(value: &str) -> egui::Color32 {
     }
 }
 
+fn format_config_error(error: ConfigError) -> String {
+    format!("{:#}", anyhow::Error::new(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::storage::StorageError;
+
+    #[test]
+    fn config_feedback_includes_the_underlying_storage_cause() {
+        let error = ConfigError::Storage(StorageError::ReadSettings {
+            path: "settings.json".into(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied"),
+        });
+
+        assert_eq!(
+            format_config_error(error),
+            "could not read settings file settings.json: access denied"
+        );
+    }
+}
+
 pub fn launch() -> Result<()> {
     let storage = super::storage::open()?;
     let settings = Settings::load(&storage);
@@ -319,7 +349,10 @@ pub fn launch() -> Result<()> {
             Ok(configured) => (configured, None),
             Err(error) => (
                 false,
-                Some(format!("Could not read Discord token status: {error:#}")),
+                Some(format!(
+                    "Could not read Discord token status: {}",
+                    format_config_error(error)
+                )),
             ),
         };
     let (spotify_paired, spotify_status_error) = match spotify::has_saved_credentials(&storage) {
@@ -418,7 +451,7 @@ async fn run_controller(
                         tokio::spawn(application::run(app_storage, shutdown_receiver, reporter));
                     let result = match bot_task.await {
                         Ok(result) => result,
-                        Err(error) => Err(anyhow::anyhow!("bot task failed: {error}")),
+                        Err(error) => Err(anyhow::Error::new(error).context("bot task failed")),
                     };
                     let _ = completion_sender.send(result);
                 });
@@ -449,9 +482,13 @@ async fn run_controller(
                         reporter.set_error(None);
                     }
                     Err(error) => {
+                        tracing::error!(
+                            error = %format!("{error:#}"),
+                            "Bot stopped with an error"
+                        );
                         reporter.set_phase("Error");
                         reporter.set_error(Some(format!("{error:#}")));
-                        reporter.event(format!("Bot stopped: {error}"));
+                        reporter.event(format!("Bot stopped: {error:#}"));
                     }
                 }
             }

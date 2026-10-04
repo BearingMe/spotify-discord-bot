@@ -106,7 +106,7 @@ impl SpotifyProvider {
                     info!("Restored the cached Spotify Connect session");
                 }
                 Err(err) => {
-                    warn!(%err, "Cached Spotify credentials could not be restored; select the device in Spotify to pair again")
+                    warn!(error = %format!("{err:#}"), "Cached Spotify credentials could not be restored; select the device in Spotify to pair again")
                 }
             }
         }
@@ -131,7 +131,7 @@ impl SpotifyProvider {
                     if let Some(spirc) = active_spirc.take()
                         && let Err(err) = spirc.shutdown()
                     {
-                        warn!(%err, "Could not cleanly stop the previous Spotify session");
+                        warn!(error = %crate::platform::format_error_chain(&err), "Could not cleanly stop the previous Spotify session");
                     }
                     if let Some(task) = active_task.take() {
                         let _ = task.await;
@@ -161,7 +161,7 @@ impl SpotifyProvider {
                             active_task = Some(tokio::spawn(task));
                             info!("Spotify Connect session authenticated and ready");
                         }
-                        Err(err) => warn!(%err, "Spotify pairing failed; select the device again to retry"),
+                        Err(err) => warn!(error = %format!("{err:#}"), "Spotify pairing failed; select the device again to retry"),
                     }
                 }
                 result = wait_for_optional_task(&mut active_task) => {
@@ -173,7 +173,7 @@ impl SpotifyProvider {
                     active_task = None;
                     active_spirc = None;
                     if let Err(err) = result {
-                        warn!(%err, "Spotify Connect player task stopped; waiting for another device transfer");
+                        warn!(error = %crate::platform::format_error_chain(&err), "Spotify Connect player task stopped; waiting for another device transfer");
                     } else {
                         warn!("Spotify Connect player task stopped; waiting for another device transfer");
                     }
@@ -185,7 +185,7 @@ impl SpotifyProvider {
                         if let Some(spirc) = active_spirc.take()
                             && let Err(err) = spirc.shutdown()
                         {
-                            warn!(%err, "Could not cleanly stop the Spotify session");
+                            warn!(error = %crate::platform::format_error_chain(&err), "Could not cleanly stop the Spotify session");
                         }
                         if let Some(task) = active_task.take() {
                             let _ = task.await;

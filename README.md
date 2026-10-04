@@ -32,6 +32,23 @@ cargo run --release -- --headless
 
 Press Ctrl+C to stop headless mode.
 
+## Logs
+
+The bot writes logs to the console and to plain-text files rotated daily. It keeps up to seven matching daily files; this limits file count, not total disk usage. Log files are stored at:
+
+- Windows: `%LOCALAPPDATA%\VoiceRoomBot\Logs`
+- macOS: `~/Library/Logs/VoiceRoomBot`
+- Linux and other Unix systems: `$XDG_STATE_HOME/VoiceRoomBot/Logs`, or `~/.local/state/VoiceRoomBot/Logs` when `XDG_STATE_HOME` is unset
+
+By default, the bot logs its own informational events and warnings from dependencies. Set `RUST_LOG` to adjust filtering, for example in PowerShell:
+
+```powershell
+$env:RUST_LOG = 'warn,voice_room_bot=debug'
+cargo run --release
+```
+
+The application does not intentionally log Discord tokens or Spotify credentials. Avoid broad dependency `debug`/`trace` filters when handling logs that may contain sensitive service diagnostics.
+
 ## Spotify playback
 
 1. Start the bot. The receiver is advertised on the local network as the configured `SPOTIFY_DEVICE_NAME` (default `Discord Music Receiver`).

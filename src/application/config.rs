@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
-use anyhow::{Context as _, Result, bail};
 use tracing::warn;
+
+mod error;
+pub use error::{ConfigError, ConfigResult};
 
 use crate::{
     adapters::discord::DiscordConfig, modules::storage::Storage,
@@ -27,27 +29,29 @@ struct SettingsBaseline {
 }
 
 impl Settings {
-    pub fn save_discord_token(storage: &Storage, token: &str) -> Result<()> {
+    pub fn save_discord_token(storage: &Storage, token: &str) -> ConfigResult<()> {
         let token = token.trim();
         if token.is_empty() {
-            bail!("Discord bot token cannot be empty");
+            return Err(ConfigError::EmptyDiscordToken);
         }
-        storage.set_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY, token)
+        storage.set_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY, token)?;
+        Ok(())
     }
 
-    pub fn delete_discord_token(storage: &Storage) -> Result<()> {
-        storage.delete_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY)
+    pub fn delete_discord_token(storage: &Storage) -> ConfigResult<()> {
+        storage.delete_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY)?;
+        Ok(())
     }
 
-    pub fn has_discord_token(storage: &Storage) -> Result<bool> {
+    pub fn has_discord_token(storage: &Storage) -> ConfigResult<bool> {
         let fallback_token = non_empty_var("DISCORD_TOKEN");
         let stored_token = match storage.get_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY) {
             Ok(token) => token,
             Err(error) if fallback_token.is_some() => {
-                warn!(%error, "Could not read the saved Discord token; using DISCORD_TOKEN fallback");
+                warn!(error = %crate::platform::format_error_chain(&error), "Could not read the saved Discord token; using DISCORD_TOKEN fallback");
                 None
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         Ok(stored_token
             .filter(|token| !token.trim().is_empty())
@@ -82,19 +86,19 @@ impl Settings {
         }
     }
 
-    fn load_fresh(storage: &Storage) -> Result<Self> {
+    fn load_fresh(storage: &Storage) -> ConfigResult<Self> {
         Ok(Self::load(&storage.snapshot()?))
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> ConfigResult<()> {
         if self.spotify_device_name.trim().is_empty() {
-            bail!("Spotify Connect device name cannot be empty");
+            return Err(ConfigError::EmptySpotifyDeviceName);
         }
         validate_discord_settings(&self.guild_scope, &self.control_user_ids)?;
         Ok(())
     }
 
-    pub fn save(&mut self, storage: &Storage) -> Result<()> {
+    pub fn save(&mut self, storage: &Storage) -> ConfigResult<()> {
         self.validate()?;
         let mut updates = Vec::new();
         if self.guild_scope != self.baseline.guild_scope {
@@ -122,27 +126,24 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    pub fn load(storage: &Storage) -> Result<Self> {
+    pub fn load(storage: &Storage) -> ConfigResult<Self> {
         let fallback_token = non_empty_var("DISCORD_TOKEN");
         let stored_token = match storage.get_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY) {
             Ok(token) => token,
             Err(error) if fallback_token.is_some() => {
-                warn!(%error, "Could not read the saved Discord token; using DISCORD_TOKEN fallback");
+                warn!(error = %crate::platform::format_error_chain(&error), "Could not read the saved Discord token; using DISCORD_TOKEN fallback");
                 None
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         let token = stored_token
             .or(fallback_token)
             .filter(|token| !token.trim().is_empty())
-            .context("Discord bot token is missing; set it in Settings or DISCORD_TOKEN")?;
+            .ok_or(ConfigError::MissingDiscordToken)?;
 
         let settings = Settings::load_fresh(storage)?;
         settings.validate()?;
-        let guild_scope = (!settings.guild_scope.trim().is_empty())
-            .then(|| settings.guild_scope.trim().parse::<u64>())
-            .transpose()
-            .context("Discord guild ID must be numeric")?;
+        let guild_scope = parse_guild_id(&settings.guild_scope)?;
         let control_user_ids = parse_control_user_ids(&settings.control_user_ids)?;
         Ok(Self {
             discord: DiscordConfig::new(token.trim().to_owned(), guild_scope, control_user_ids),
@@ -151,29 +152,43 @@ impl AppConfig {
     }
 }
 
-fn validate_discord_settings(guild_scope: &str, control_user_ids: &str) -> Result<()> {
+fn validate_discord_settings(guild_scope: &str, control_user_ids: &str) -> ConfigResult<()> {
     if !guild_scope.trim().is_empty() {
         guild_scope
             .trim()
             .parse::<u64>()
-            .context("Discord guild ID must be numeric")?;
+            .map_err(ConfigError::InvalidGuildId)?;
     }
     parse_control_user_ids(control_user_ids)?;
     Ok(())
 }
 
-fn parse_control_user_ids(value: &str) -> Result<HashSet<u64>> {
+fn parse_guild_id(value: &str) -> ConfigResult<Option<u64>> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    value
+        .trim()
+        .parse::<u64>()
+        .map(Some)
+        .map_err(ConfigError::InvalidGuildId)
+}
+
+fn parse_control_user_ids(value: &str) -> ConfigResult<HashSet<u64>> {
     let ids = value
         .split(',')
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(|id| {
             id.parse::<u64>()
-                .with_context(|| format!("invalid Discord user ID: {id}"))
+                .map_err(|source| ConfigError::InvalidControlUserId {
+                    id: id.to_owned(),
+                    source,
+                })
         })
-        .collect::<Result<HashSet<_>>>()?;
+        .collect::<ConfigResult<HashSet<_>>>()?;
     if ids.is_empty() {
-        bail!("at least one authorized Discord user ID is required");
+        return Err(ConfigError::NoAuthorizedControlUsers);
     }
     Ok(ids)
 }
@@ -248,5 +263,65 @@ mod tests {
             reopened.get_setting("spotify", "device_name").as_deref(),
             Some("New receiver")
         );
+    }
+
+    #[rstest]
+    #[case::alphabetic("abc")]
+    #[case::overflow("18446744073709551616")]
+    fn invalid_guild_ids_have_a_distinct_error(#[case] value: &str) {
+        assert!(matches!(
+            parse_guild_id(value),
+            Err(ConfigError::InvalidGuildId(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_control_user_id_preserves_the_parse_source() {
+        let error = parse_control_user_ids("not-an-id").unwrap_err();
+        match &error {
+            ConfigError::InvalidControlUserId { id, .. } => {
+                assert_eq!(id, "not-an-id");
+            }
+            error => panic!("expected invalid control user id, got {error:?}"),
+        }
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn empty_authorization_list_has_a_distinct_error() {
+        assert!(matches!(
+            parse_control_user_ids(" , \t"),
+            Err(ConfigError::NoAuthorizedControlUsers)
+        ));
+    }
+
+    #[rstest]
+    fn fresh_settings_preserve_storage_error_types_and_sources(settings_dir: TempDir) {
+        let path = settings_dir.path().join("settings.json");
+        let storage = Storage::open_at(path.clone()).unwrap();
+        std::fs::write(&path, "not valid json").unwrap();
+
+        let error = Settings::load_fresh(&storage).unwrap_err();
+        assert!(matches!(
+            &error,
+            ConfigError::Storage(crate::modules::storage::StorageError::ParseSettings { .. })
+        ));
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[rstest]
+    fn blank_spotify_device_name_has_a_distinct_error(settings_dir: TempDir) {
+        let path = settings_dir.path().join("settings.json");
+        let storage = Storage::open_at(path).unwrap();
+        storage
+            .set_settings(&[("discord", "control_user_ids", "123")])
+            .unwrap();
+        let mut settings = Settings::load(&storage);
+        settings.spotify_device_name = " \t".to_owned();
+
+        assert!(matches!(
+            settings.validate(),
+            Err(ConfigError::EmptySpotifyDeviceName)
+        ));
     }
 }
