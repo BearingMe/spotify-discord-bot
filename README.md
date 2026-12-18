@@ -86,6 +86,10 @@ cargo test
 
 The exe is written to `target\release\voice-room-bot.exe`. Pushing a `v*` tag builds it in CI and publishes a GitHub release. See [`docs/architecture.md`](docs/architecture.md) for how the code is organized.
 
+## License
+
+[MIT](LICENSE)
+
 ## Disclaimer
 
 This project is not affiliated with Spotify or Discord. It relies on an unofficial Spotify Connect implementation ([librespot](https://github.com/librespot-org/librespot)), which may stop working if Spotify changes its service. It is meant for personal use on your own network. Make sure your use complies with Spotify's and Discord's terms of service.
