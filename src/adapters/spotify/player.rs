@@ -22,6 +22,7 @@ fn format_duration(duration: Duration) -> String {
     format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
 }
 
+/// Start a Spotify Connect session, player and controller for this device.
 pub(super) async fn start_spirc(
     credentials: Credentials,
     session_config: SessionConfig,
@@ -72,6 +73,7 @@ pub(super) async fn start_spirc(
         .context("Spotify authentication or Connect initialization failed")
 }
 
+/// Describe a player event as an activity message, if it is worth reporting.
 fn playback_event_activity(event: &PlayerEvent) -> Option<String> {
     match event {
         PlayerEvent::Loading { position_ms, .. } => {

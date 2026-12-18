@@ -51,6 +51,7 @@ pub(super) struct VoiceState {
 }
 
 impl VoiceState {
+    /// Creates an empty voice state with no owner and no operation in progress.
     pub(super) fn new() -> Self {
         Self {
             owner: Arc::new(Mutex::new(None)),
@@ -74,6 +75,7 @@ pub(super) enum LeaveOutcome {
     Failed(String),
 }
 
+/// Finds the guild and voice channel the command's caller is currently in.
 pub(super) fn caller_voice_channel(
     ctx: &Context,
     command: &CommandInteraction,
@@ -93,6 +95,7 @@ pub(super) fn caller_voice_channel(
     Ok((guild_id, channel_id))
 }
 
+/// Joins the caller's voice channel after preflight and conflict checks.
 pub(super) async fn join(
     state: &VoiceState,
     ctx: &Context,
@@ -181,6 +184,7 @@ pub(super) async fn join(
     }
 }
 
+/// Leaves the voice channel if this voice state owns it.
 pub(super) async fn leave(
     state: &VoiceState,
     ctx: &Context,
@@ -230,6 +234,7 @@ pub(super) async fn leave(
     }
 }
 
+/// Returns the voice channel Songbird currently has for the guild, if any.
 pub(super) async fn active_channel(
     manager: &songbird::Songbird,
     guild_id: GuildId,
@@ -241,6 +246,7 @@ pub(super) async fn active_channel(
         .map(|channel_id| ChannelId::new(channel_id.0.get()))
 }
 
+/// Drops the recorded owner when Songbird no longer has the bot in that channel.
 async fn clear_stale_owner(
     manager: &songbird::Songbird,
     state: &VoiceState,
@@ -263,6 +269,7 @@ async fn clear_stale_owner(
     }
 }
 
+/// Clears ownership and cleans up Songbird when the bot leaves or moves channels.
 pub(super) async fn on_bot_voice_state_update(
     ctx: &Context,
     guild_id: GuildId,
@@ -313,6 +320,7 @@ pub(super) async fn on_bot_voice_state_update(
     }
 }
 
+/// Replays provider audio after each discontinuity until shutdown or stop.
 pub(super) async fn route_discontinuities(
     mut discontinuities: watch::Receiver<u64>,
     mut context: watch::Receiver<Option<Context>>,
@@ -367,6 +375,7 @@ pub(super) async fn route_discontinuities(
     }
 }
 
+/// Replaces the active voice input with a fresh provider audio reader.
 async fn replace_provider_audio(
     context: &Context,
     audio_bridge: &Arc<AudioBridge>,
@@ -395,6 +404,7 @@ async fn replace_provider_audio(
     call.lock().await.play_only_input(input);
 }
 
+/// Checks bot permissions and capacity for a channel before joining it.
 async fn preflight_voice_channel(
     ctx: &Context,
     guild_id: GuildId,
@@ -495,6 +505,7 @@ async fn preflight_voice_channel(
     Ok(Some(can_speak))
 }
 
+/// Lists the join permissions the bot is missing.
 fn missing_join_permissions(can_view_channel: bool, can_connect: bool) -> Vec<&'static str> {
     let mut missing = Vec::new();
     if !can_view_channel {
@@ -506,6 +517,7 @@ fn missing_join_permissions(can_view_channel: bool, can_connect: bool) -> Vec<&'
     missing
 }
 
+/// Builds a missing-permissions error, or None when nothing is missing.
 fn missing_permissions_error(can_view_channel: bool, can_connect: bool) -> Option<VoiceError> {
     let missing = missing_join_permissions(can_view_channel, can_connect);
     (!missing.is_empty()).then(|| VoiceError::MissingPermissions {
@@ -513,6 +525,7 @@ fn missing_permissions_error(can_view_channel: bool, can_connect: bool) -> Optio
     })
 }
 
+/// Tells whether a channel has no room left for the bot to join.
 fn voice_channel_is_full(
     occupants: usize,
     user_limit: Option<u32>,
@@ -526,6 +539,7 @@ fn voice_channel_is_full(
             .is_some_and(|limit| occupants >= limit as usize)
 }
 
+/// Builds a channel-full error when voice_channel_is_full holds.
 fn channel_full_error(
     occupants: usize,
     user_limit: Option<u32>,

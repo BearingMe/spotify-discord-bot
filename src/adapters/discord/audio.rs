@@ -8,27 +8,32 @@ use crate::modules::audio::AudioReader;
 struct DiscordAudioReader(AudioReader);
 
 impl Read for DiscordAudioReader {
+    /// Reads PCM bytes from the wrapped audio reader.
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         self.0.read(output)
     }
 }
 
 impl Seek for DiscordAudioReader {
+    /// Seeks within the wrapped audio reader.
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.0.seek(position)
     }
 }
 
 impl MediaSource for DiscordAudioReader {
+    /// Reports that the stream cannot be seeked.
     fn is_seekable(&self) -> bool {
         false
     }
 
+    /// Reports that the stream length is unknown.
     fn byte_len(&self) -> Option<u64> {
         None
     }
 }
 
+/// Wraps an audio reader as a 44.1 kHz stereo raw PCM input for Songbird.
 pub fn pcm_input(reader: AudioReader) -> Input {
     RawAdapter::new(DiscordAudioReader(reader), 44_100, 2).into()
 }

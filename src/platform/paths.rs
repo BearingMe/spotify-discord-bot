@@ -17,12 +17,14 @@ pub(crate) enum PathError {
     RoamingAppDataUnavailable,
 }
 
+/// Return the APPDATA directory, failing when it is unset.
 pub(crate) fn roaming_app_data_dir() -> Result<PathBuf, PathError> {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .ok_or(PathError::RoamingAppDataUnavailable)
 }
 
+/// Return the platform config directory for settings.
 pub(crate) fn config_dir() -> Result<PathBuf, PathError> {
     #[cfg(windows)]
     let root = std::env::var_os("APPDATA")
@@ -38,6 +40,7 @@ pub(crate) fn config_dir() -> Result<PathBuf, PathError> {
     Ok(root)
 }
 
+/// Return the platform log directory.
 pub(crate) fn log_dir() -> Result<PathBuf, PathError> {
     #[cfg(windows)]
     let root = non_empty_env_path("LOCALAPPDATA").ok_or(PathError::LogDirectoryUnavailable)?;
@@ -63,10 +66,12 @@ pub(crate) fn log_dir() -> Result<PathBuf, PathError> {
     }
 }
 
+/// Build the log directory under the given state root.
 fn log_dir_under(root: &Path) -> PathBuf {
     root.join("VoiceRoomBot").join("Logs")
 }
 
+/// Read an environment variable as a path, ignoring empty values.
 fn non_empty_env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|value| !value.is_empty())

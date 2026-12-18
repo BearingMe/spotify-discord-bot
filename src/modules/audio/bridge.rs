@@ -19,6 +19,7 @@ pub struct AudioBridge {
 }
 
 impl AudioBridge {
+    /// Create an empty bridge with no reader attached.
     pub fn new() -> Self {
         Self::default()
     }
@@ -38,6 +39,7 @@ impl AudioBridge {
         }
     }
 
+    /// Disconnect the current reader and reject further writes.
     pub fn detach(&self) {
         lock(&self.sender).take();
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -54,6 +56,7 @@ impl AudioBridge {
         forwarded
     }
 
+    /// Send one tagged chunk to the attached reader, returning false if none.
     fn send(&self, message: AudioMessage) -> bool {
         let sender = lock(&self.sender).as_ref().cloned();
         if let Some(sender) = sender {
@@ -68,6 +71,7 @@ impl AudioBridge {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Report whether a reader is currently attached.
     pub fn is_attached(&self) -> bool {
         lock(&self.sender).is_some()
     }
@@ -82,6 +86,7 @@ pub struct AudioReader {
 }
 
 impl Read for AudioReader {
+    /// Fill output with live PCM, or silence on underrun, skipping stale audio.
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);
@@ -118,11 +123,13 @@ impl Read for AudioReader {
 }
 
 impl Seek for AudioReader {
+    /// Reject seeking, since the live stream is not seekable.
     fn seek(&mut self, _position: SeekFrom) -> io::Result<u64> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }
 
+/// Lock a mutex, recovering the guard even if it was poisoned.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()

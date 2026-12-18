@@ -3,11 +3,13 @@ use uuid::Uuid;
 
 use crate::platform::paths;
 
+/// Return the app data directory where Spotify state is kept.
 pub(super) fn data_dir() -> Result<std::path::PathBuf> {
     let app_data = paths::roaming_app_data_dir()?;
     Ok(app_data.join("VoiceRoomBot").join("Spotify"))
 }
 
+/// Load the cached device ID, generating and saving a new one if absent.
 pub(super) fn load_or_create_device_id(data_dir: &std::path::Path) -> Result<String> {
     let path = data_dir.join("device-id");
     match std::fs::read_to_string(&path) {

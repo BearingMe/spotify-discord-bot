@@ -55,6 +55,7 @@ impl Storage {
         })
     }
 
+    /// Look up a setting value in the in-memory settings.
     pub fn get_setting(&self, namespace: &str, key: &str) -> Option<String> {
         lock(&self.settings)
             .get(namespace)
@@ -72,6 +73,7 @@ impl Storage {
         })
     }
 
+    /// Persist one or more settings, merging with the latest file contents.
     pub fn set_settings(&self, values: &[(&str, &str, &str)]) -> StorageResult<()> {
         if values.is_empty() {
             return Ok(());
@@ -97,14 +99,17 @@ impl Storage {
         credentials::get(namespace, key).map_err(Into::into)
     }
 
+    /// Store a secret in the operating system's credential store.
     pub fn set_secret(&self, namespace: &str, key: &str, secret: &str) -> StorageResult<()> {
         credentials::set(namespace, key, secret).map_err(Into::into)
     }
 
+    /// Delete a secret from the operating system's credential store.
     pub fn delete_secret(&self, namespace: &str, key: &str) -> StorageResult<()> {
         credentials::delete(namespace, key).map_err(Into::into)
     }
 
+    /// Atomically write the settings map to disk via a temporary file.
     fn persist(&self, settings: &SettingsMap) -> StorageResult<()> {
         let contents =
             serde_json::to_vec_pretty(settings).map_err(StorageError::SerializeSettings)?;
@@ -151,6 +156,7 @@ impl Storage {
         Ok(())
     }
 
+    /// Open and exclusively lock the settings lock file.
     fn lock_settings_file(&self) -> StorageResult<File> {
         let lock_path = self.settings_path.with_extension("json.lock");
         let file = OpenOptions::new()
@@ -172,6 +178,7 @@ impl Storage {
     }
 }
 
+/// Read and parse the settings file, returning empty settings if absent.
 fn read_settings(path: &Path) -> StorageResult<SettingsMap> {
     match std::fs::read(path) {
         Ok(contents) => {
@@ -188,6 +195,7 @@ fn read_settings(path: &Path) -> StorageResult<SettingsMap> {
     }
 }
 
+/// Lock a mutex, recovering the guard even if it was poisoned.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()

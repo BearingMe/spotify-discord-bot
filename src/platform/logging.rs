@@ -24,12 +24,14 @@ pub(crate) struct LoggingGuard {
 }
 
 impl LoggingGuard {
+    /// Return the directory log files are written to, if file logging is active.
     pub(crate) fn log_directory(&self) -> Option<&Path> {
         self.log_directory.as_deref()
     }
 }
 
 impl Drop for LoggingGuard {
+    /// Report how many log lines were dropped when the guard is released.
     fn drop(&mut self) {
         let Some(counter) = &self.error_counter else {
             return;
@@ -44,6 +46,7 @@ impl Drop for LoggingGuard {
     }
 }
 
+/// Set up console and file logging and return a guard that keeps it alive.
 pub(crate) fn initialize() -> LoggingGuard {
     dotenvy::dotenv().ok();
     let filter = configured_filter();
@@ -92,6 +95,7 @@ pub(crate) fn initialize() -> LoggingGuard {
     }
 }
 
+/// Join an error and all its sources into one message.
 pub(crate) fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut message = error.to_string();
     let mut source = error.source();
@@ -103,6 +107,7 @@ pub(crate) fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> S
     message
 }
 
+/// Build the log filter from RUST_LOG, or the defaults.
 fn configured_filter() -> EnvFilter {
     match std::env::var("RUST_LOG") {
         Ok(specification) => filter_from_spec(Some(&specification)),
@@ -114,6 +119,7 @@ fn configured_filter() -> EnvFilter {
     }
 }
 
+/// Build a log filter from a spec, adding the sensitive-target block.
 fn filter_from_spec(specification: Option<&str>) -> EnvFilter {
     let filter = match specification {
         Some(specification) => match EnvFilter::try_new(specification) {
@@ -133,11 +139,13 @@ fn filter_from_spec(specification: Option<&str>) -> EnvFilter {
     )
 }
 
+/// Return the default log levels for the app and dependencies.
 fn default_filter() -> EnvFilter {
     // Keep this application informative while making dependency logs opt-in.
     EnvFilter::new("warn,voice_room_bot=info")
 }
 
+/// Create the log directory and a daily rolling file appender.
 fn build_file_appender(directory: &Path) -> anyhow::Result<RollingFileAppender> {
     std::fs::create_dir_all(directory)
         .with_context(|| format!("could not create logging directory {}", directory.display()))?;

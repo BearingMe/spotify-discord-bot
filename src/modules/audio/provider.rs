@@ -13,10 +13,13 @@ pub enum ProviderEvent {
 
 /// Generic contract for a provider that supplies live audio to the application.
 pub trait AudioProvider: Send + Sync {
+    /// Return a short name identifying the provider.
     fn name(&self) -> &'static str;
 
+    /// Report whether the provider currently has a live connection.
     fn is_connected(&self) -> bool;
 
+    /// Start the provider, feeding audio into the bridge and events into the channel.
     fn start<'a>(
         &'a self,
         audio_bridge: Arc<AudioBridge>,

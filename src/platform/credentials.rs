@@ -21,6 +21,7 @@ pub enum CredentialError {
     Unsupported,
 }
 
+/// Read a secret from the OS credential store, or None if absent.
 pub(crate) fn get(
     namespace: &str,
     key: &str,
@@ -41,6 +42,7 @@ pub(crate) fn get(
     }
 }
 
+/// Store a secret in the OS credential store.
 pub(crate) fn set(
     namespace: &str,
     key: &str,
@@ -58,6 +60,7 @@ pub(crate) fn set(
     }
 }
 
+/// Remove a secret from the OS credential store, ignoring a missing entry.
 pub(crate) fn delete(namespace: &str, key: &str) -> std::result::Result<(), CredentialError> {
     #[cfg(windows)]
     {

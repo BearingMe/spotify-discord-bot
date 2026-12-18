@@ -29,6 +29,7 @@ struct SettingsBaseline {
 }
 
 impl Settings {
+    /// Trim and store the Discord bot token in the secret store.
     pub fn save_discord_token(storage: &Storage, token: &str) -> ConfigResult<()> {
         let token = token.trim();
         if token.is_empty() {
@@ -38,11 +39,13 @@ impl Settings {
         Ok(())
     }
 
+    /// Remove the saved Discord bot token from the secret store.
     pub fn delete_discord_token(storage: &Storage) -> ConfigResult<()> {
         storage.delete_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY)?;
         Ok(())
     }
 
+    /// Report whether a Discord token is saved or provided by the environment.
     pub fn has_discord_token(storage: &Storage) -> ConfigResult<bool> {
         let fallback_token = non_empty_var("DISCORD_TOKEN");
         let stored_token = match storage.get_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY) {
@@ -61,6 +64,7 @@ impl Settings {
                 .is_some())
     }
 
+    /// Read settings from storage, falling back to environment variables and defaults.
     pub fn load(storage: &Storage) -> Self {
         let guild_scope = storage
             .get_setting("discord", "guild_id")
@@ -86,10 +90,12 @@ impl Settings {
         }
     }
 
+    /// Read settings from a fresh storage snapshot instead of cached values.
     fn load_fresh(storage: &Storage) -> ConfigResult<Self> {
         Ok(Self::load(&storage.snapshot()?))
     }
 
+    /// Check that the device name, guild ID and control user IDs are usable.
     pub fn validate(&self) -> ConfigResult<()> {
         if self.spotify_device_name.trim().is_empty() {
             return Err(ConfigError::EmptySpotifyDeviceName);
@@ -98,6 +104,7 @@ impl Settings {
         Ok(())
     }
 
+    /// Validate and write only the fields changed since the last load or save.
     pub fn save(&mut self, storage: &Storage) -> ConfigResult<()> {
         self.validate()?;
         let mut updates = Vec::new();
@@ -126,6 +133,7 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// Build the runtime config from the stored or environment token and settings.
     pub fn load(storage: &Storage) -> ConfigResult<Self> {
         let fallback_token = non_empty_var("DISCORD_TOKEN");
         let stored_token = match storage.get_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY) {
@@ -152,6 +160,7 @@ impl AppConfig {
     }
 }
 
+/// Check that the guild ID and control user ID list parse correctly.
 fn validate_discord_settings(guild_scope: &str, control_user_ids: &str) -> ConfigResult<()> {
     if !guild_scope.trim().is_empty() {
         guild_scope
@@ -163,6 +172,7 @@ fn validate_discord_settings(guild_scope: &str, control_user_ids: &str) -> Confi
     Ok(())
 }
 
+/// Parse an optional guild ID, treating blank input as unset.
 fn parse_guild_id(value: &str) -> ConfigResult<Option<u64>> {
     if value.trim().is_empty() {
         return Ok(None);
@@ -174,6 +184,7 @@ fn parse_guild_id(value: &str) -> ConfigResult<Option<u64>> {
         .map_err(ConfigError::InvalidGuildId)
 }
 
+/// Parse a comma-separated list of user IDs, requiring at least one.
 fn parse_control_user_ids(value: &str) -> ConfigResult<HashSet<u64>> {
     let ids = value
         .split(',')

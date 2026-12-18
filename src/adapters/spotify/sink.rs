@@ -14,22 +14,26 @@ pub struct SpotifySink {
 }
 
 impl SpotifySink {
+    /// Create a sink that forwards decoded audio into the given bridge.
     pub fn new(bridge: Arc<AudioBridge>) -> Self {
         Self { bridge }
     }
 }
 
 impl Sink for SpotifySink {
+    /// Flush buffered audio when playback starts.
     fn start(&mut self) -> SinkResult<()> {
         self.bridge.flush();
         Ok(())
     }
 
+    /// Flush buffered audio when playback stops.
     fn stop(&mut self) -> SinkResult<()> {
         self.bridge.flush();
         Ok(())
     }
 
+    /// Forward decoded samples to the bridge, pacing when no reader is attached.
     fn write(&mut self, packet: AudioPacket, _converter: &mut Converter) -> SinkResult<()> {
         let samples = packet
             .samples()

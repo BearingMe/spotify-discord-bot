@@ -42,6 +42,7 @@ pub struct BotApp {
 }
 
 impl BotApp {
+    /// Create the app from the controller channels, storage and loaded settings.
     fn new(
         commands: mpsc::UnboundedSender<UiCommand>,
         status: watch::Receiver<AppStatus>,
@@ -63,10 +64,12 @@ impl BotApp {
         }
     }
 
+    /// Send a command to the bot controller, ignoring a closed channel.
     fn send(&self, command: UiCommand) {
         let _ = self.commands.send(command);
     }
 
+    /// Draw a titled card showing a colored status value.
     fn status_card(ui: &mut egui::Ui, title: &str, value: &str, color: egui::Color32) {
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(12))
@@ -77,6 +80,7 @@ impl BotApp {
             });
     }
 
+    /// Save edited settings and the token input, then report the result.
     fn save_settings(&mut self) {
         if let Err(error) = self.settings.save(&self.storage) {
             self.settings_feedback = Some(format!(
@@ -101,6 +105,7 @@ impl BotApp {
         self.settings_feedback = Some("Settings saved. Restart the bot to apply changes.".into());
     }
 
+    /// Delete the saved Discord token and report the result.
     fn forget_discord_token(&mut self) {
         match Settings::delete_discord_token(&self.storage) {
             Ok(()) => {
@@ -121,6 +126,7 @@ impl BotApp {
         }
     }
 
+    /// Delete the saved Spotify credentials and report the result.
     fn forget_spotify_pairing(&mut self) {
         match spotify::forget_saved_credentials(&self.storage) {
             Ok(()) => {
@@ -137,6 +143,7 @@ impl BotApp {
         }
     }
 
+    /// Re-check whether Spotify credentials are saved and report the result.
     fn refresh_spotify_pairing(&mut self) {
         match spotify::has_saved_credentials(&self.storage) {
             Ok(paired) => {
@@ -152,6 +159,7 @@ impl BotApp {
 }
 
 impl eframe::App for BotApp {
+    /// Draw one frame of the window and send any button commands.
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(250));
         let status = self.status.borrow_and_update().clone();
@@ -308,6 +316,7 @@ impl eframe::App for BotApp {
     }
 }
 
+/// Pick a display color for a connection status value.
 fn state_color(value: &str) -> egui::Color32 {
     if value == "Connected" {
         egui::Color32::from_rgb(92, 196, 132)
@@ -318,6 +327,7 @@ fn state_color(value: &str) -> egui::Color32 {
     }
 }
 
+/// Format a config error with its full cause chain.
 fn format_config_error(error: ConfigError) -> String {
     format!("{:#}", anyhow::Error::new(error))
 }
@@ -341,6 +351,7 @@ mod tests {
     }
 }
 
+/// Start the bot controller thread and open the settings window.
 pub fn launch() -> Result<()> {
     let storage = super::storage::open()?;
     let settings = Settings::load(&storage);
@@ -420,6 +431,7 @@ pub fn launch() -> Result<()> {
     thread_result
 }
 
+/// Handle start and stop commands and track the running bot until shutdown.
 async fn run_controller(
     mut commands: mpsc::UnboundedReceiver<UiCommand>,
     status_sender: watch::Sender<AppStatus>,

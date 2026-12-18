@@ -13,6 +13,7 @@ use super::{
     voice::{self, JoinOutcome, LeaveOutcome},
 };
 
+/// Handles /join by connecting to the caller's voice channel and reporting the result.
 pub(super) async fn join_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
     if let Err(error) = command.defer_ephemeral(&ctx.http).await {
         warn!(error = %format_interaction_error_chain(&error, &command.token), "Failed to acknowledge /join interaction");
@@ -87,6 +88,7 @@ pub(super) async fn join_command(ctx: &Context, command: &CommandInteraction, ha
     }
 }
 
+/// Handles /leave by disconnecting the bot if the caller is in its channel.
 pub(super) async fn leave_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
     if let Err(error) = command.defer_ephemeral(&ctx.http).await {
         warn!(error = %format_interaction_error_chain(&error, &command.token), "Failed to acknowledge /leave interaction");
@@ -142,6 +144,7 @@ pub(super) async fn leave_command(ctx: &Context, command: &CommandInteraction, h
     }
 }
 
+/// Handles /status by reporting voice and provider connection state.
 pub(super) async fn status_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
     let Some(guild_id) = command.guild_id else {
         reply(ctx, command, "This command only works in a server.").await;
@@ -170,6 +173,7 @@ pub(super) async fn status_command(ctx: &Context, command: &CommandInteraction, 
     reply(ctx, command, format!("{voice_status} {provider_status}")).await;
 }
 
+/// Sends an ephemeral response to a slash command, logging any failure.
 pub(super) async fn reply(ctx: &Context, command: &CommandInteraction, content: impl Into<String>) {
     if let Err(err) = command
         .create_response(
@@ -186,6 +190,7 @@ pub(super) async fn reply(ctx: &Context, command: &CommandInteraction, content: 
     }
 }
 
+/// Edits the deferred slash-command response, logging any failure.
 async fn edit_reply(ctx: &Context, command: &CommandInteraction, content: impl Into<String>) {
     if let Err(err) = command
         .edit_response(&ctx.http, EditInteractionResponse::new().content(content))
@@ -195,6 +200,7 @@ async fn edit_reply(ctx: &Context, command: &CommandInteraction, content: impl I
     }
 }
 
+/// Formats an error chain with the interaction token redacted.
 fn format_interaction_error_chain(
     error: &(dyn std::error::Error + 'static),
     interaction_token: &str,

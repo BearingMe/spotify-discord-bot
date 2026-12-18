@@ -27,5 +27,6 @@ Sources: [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/), [Ru
 
 - Prefer explicit enums and newtypes for state with a finite meaning instead of encoding it in loosely related strings or booleans.
 - Borrow when a value is only inspected; clone when ownership must cross a task or outlive the current scope, and make that ownership transfer visible.
+- Give every function and method outside `#[cfg(test)]` a one- or two-line `///` comment saying what it does, in plain words. Skip `# Examples`/`# Arguments` sections and don't just restate the name.
 - Document public contracts and non-obvious invariants with rustdoc/comments; do not repeat implementation details that are clear from the code.
 - Let `rustfmt` define layout; do not add competing manual formatting rules.

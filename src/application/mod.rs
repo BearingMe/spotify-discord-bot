@@ -23,6 +23,7 @@ pub mod ui;
 
 use self::{config::AppConfig, status::StatusReporter};
 
+/// Initialize logging and start headless or GUI mode based on the arguments.
 pub fn entry() -> Result<()> {
     let logging_guard = crate::platform::initialize();
     let headless = crate::platform::environment::has_argument("--headless");
@@ -45,6 +46,7 @@ pub fn entry() -> Result<()> {
     result
 }
 
+/// Run the bot until Discord stops or shutdown is requested, then report status.
 pub async fn run(
     storage: Storage,
     mut shutdown: watch::Receiver<bool>,
@@ -179,6 +181,7 @@ pub async fn run(
     }
 }
 
+/// Signal the audio provider to stop and wait for the Discord task to finish.
 async fn stop_provider_and_wait_for_discord(
     provider_shutdown: &watch::Sender<bool>,
     discord_task: tokio::task::JoinHandle<Result<()>>,
@@ -190,10 +193,12 @@ async fn stop_provider_and_wait_for_discord(
     }
 }
 
+/// Wrap a failed task join in an error with the given context.
 fn task_join_error(context: &'static str, error: tokio::task::JoinError) -> anyhow::Error {
     anyhow::Error::new(error).context(context)
 }
 
+/// Run the audio provider, restarting it after errors until shutdown.
 async fn run_provider(
     provider: Arc<dyn AudioProvider>,
     audio_bridge: Arc<AudioBridge>,
@@ -227,6 +232,7 @@ async fn run_provider(
     }
 }
 
+/// Forward provider activity to the status reporter and track playback discontinuities.
 async fn forward_provider_events(
     mut events: mpsc::UnboundedReceiver<ProviderEvent>,
     discontinuities: watch::Sender<u64>,
@@ -253,6 +259,7 @@ async fn forward_provider_events(
     }
 }
 
+/// Forward Discord connection, activity, voice and error events to the status reporter.
 async fn forward_discord_events(
     mut events: mpsc::UnboundedReceiver<DiscordEvent>,
     reporter: StatusReporter,

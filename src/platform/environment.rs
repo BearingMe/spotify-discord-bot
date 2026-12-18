@@ -3,10 +3,12 @@ pub(crate) fn non_empty_var(name: &str) -> Option<String> {
     non_empty(std::env::var(name).ok())
 }
 
+/// Check whether a command-line argument is present.
 pub(crate) fn has_argument(value: &str) -> bool {
     std::env::args().any(|argument| argument == value)
 }
 
+/// Drop the value if it is missing or only whitespace.
 fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
 }

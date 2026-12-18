@@ -36,6 +36,7 @@ pub(crate) struct SpotifyProvider {
 }
 
 impl SpotifyProvider {
+    /// Create a provider for the named device, backed by the given storage.
     pub(crate) fn new(device_name: String, storage: Storage) -> Self {
         Self {
             device_name,
@@ -206,14 +207,17 @@ impl SpotifyProvider {
 }
 
 impl AudioProvider for SpotifyProvider {
+    /// Return the provider's display name.
     fn name(&self) -> &'static str {
         "Spotify Connect"
     }
 
+    /// Report whether a Spotify session is currently connected.
     fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
     }
 
+    /// Run the provider until shutdown, forwarding audio and events.
     fn start<'a>(
         &'a self,
         audio_bridge: Arc<AudioBridge>,

@@ -25,6 +25,7 @@ pub(super) struct Handler {
     pub(super) events: UnboundedSender<DiscordEvent>,
 }
 
+/// Runs the Discord client until shutdown or a fatal stop, emitting connection events.
 pub(crate) async fn run(
     config: DiscordConfig,
     audio_bridge: Arc<AudioBridge>,
@@ -87,6 +88,7 @@ pub(crate) async fn run(
 
 #[async_trait]
 impl EventHandler for Handler {
+    /// Publishes the ready context and registers the slash commands.
     async fn ready(&self, ctx: Context, ready: Ready) {
         self.provider_context.send_replace(Some(ctx.clone()));
         info!(user = %ready.user.name, "Connected to Discord");
@@ -121,6 +123,7 @@ impl EventHandler for Handler {
         }
     }
 
+    /// Maps a shard stage change to a connection state and reports it.
     async fn shard_stage_update(&self, _ctx: Context, event: ShardStageUpdateEvent) {
         let (state, activity) = match event.new {
             ConnectionStage::Connected => (
@@ -136,6 +139,7 @@ impl EventHandler for Handler {
         emit_activity(&self.events, activity);
     }
 
+    /// Routes slash commands from allowed users to their handlers.
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         let Interaction::Command(command) = interaction else {
             return;
@@ -159,6 +163,7 @@ impl EventHandler for Handler {
         }
     }
 
+    /// Forwards the bot's own voice-state changes to the voice module.
     async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
         if new.user_id != ctx.cache.current_user().id {
             return;
@@ -178,6 +183,7 @@ impl EventHandler for Handler {
         .await;
     }
 
+    /// Records that Discord sent a voice server update, without logging its details.
     async fn voice_server_update(
         &self,
         _ctx: Context,
