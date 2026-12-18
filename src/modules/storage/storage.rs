@@ -1,56 +1,97 @@
-//! Generic namespaced settings and OS-backed secret storage.
+//! Settings and secrets, all kept in the operating system's credential store.
+//!
+//! Secrets each get their own credential entry. Non-secret settings are stored
+//! together as one JSON document in a single entry, so there is exactly one
+//! place where the application persists configuration.
 
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
-
-use fs2::FileExt;
 
 use super::{StorageError, StorageResult};
 use crate::platform::credentials;
 
 type SettingsMap = BTreeMap<String, BTreeMap<String, String>>;
-static NEXT_TEMP_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Credential-store service name used for every entry this application owns.
+const NAMESPACE: &str = "VoiceRoomBot";
+/// Credential-store account holding the JSON settings document.
+const SETTINGS_KEY: &str = "Settings";
+
+#[derive(Clone)]
+enum Backend {
+    CredentialStore,
+    #[cfg(test)]
+    Memory(Arc<Mutex<BTreeMap<(String, String), String>>>),
+}
+
+impl Backend {
+    /// Read one entry, or None if it does not exist.
+    fn get(&self, namespace: &str, key: &str) -> StorageResult<Option<String>> {
+        match self {
+            Backend::CredentialStore => credentials::get(namespace, key).map_err(Into::into),
+            #[cfg(test)]
+            Backend::Memory(entries) => Ok(lock(entries)
+                .get(&(namespace.to_owned(), key.to_owned()))
+                .cloned()),
+        }
+    }
+
+    /// Create or replace one entry.
+    fn set(&self, namespace: &str, key: &str, value: &str) -> StorageResult<()> {
+        match self {
+            Backend::CredentialStore => credentials::set(namespace, key, value).map_err(Into::into),
+            #[cfg(test)]
+            Backend::Memory(entries) => {
+                lock(entries).insert((namespace.to_owned(), key.to_owned()), value.to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    /// Remove one entry, ignoring a missing one.
+    fn delete(&self, namespace: &str, key: &str) -> StorageResult<()> {
+        match self {
+            Backend::CredentialStore => credentials::delete(namespace, key).map_err(Into::into),
+            #[cfg(test)]
+            Backend::Memory(entries) => {
+                lock(entries).remove(&(namespace.to_owned(), key.to_owned()));
+                Ok(())
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Storage {
-    settings_path: Arc<PathBuf>,
+    backend: Backend,
     settings: Arc<Mutex<SettingsMap>>,
 }
 
 impl Storage {
-    /// Open settings stored at an explicit path, creating its parent directory if needed.
-    pub fn open_at(settings_path: impl Into<PathBuf>) -> StorageResult<Self> {
-        let settings_path = settings_path.into();
-        if let Some(parent) = settings_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| {
-                StorageError::CreateSettingsDirectory {
-                    path: parent.to_path_buf(),
-                    source,
-                }
-            })?;
-        }
-        let settings = match std::fs::read(&settings_path) {
-            Ok(contents) => {
-                serde_json::from_slice(&contents).map_err(|source| StorageError::ParseSettings {
-                    path: settings_path.clone(),
-                    source,
-                })?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => SettingsMap::new(),
-            Err(source) => {
-                return Err(StorageError::ReadSettings {
-                    path: settings_path.clone(),
-                    source,
-                });
-            }
-        };
+    /// Open the application's storage in the OS credential store.
+    pub fn open() -> StorageResult<Self> {
+        Self::with_backend(Backend::CredentialStore)
+    }
+
+    /// Open an isolated in-memory store for tests.
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self::with_backend(Backend::Memory(Arc::default())).expect("empty memory store opens")
+    }
+
+    /// Open another handle on the same backing store with its own cached settings.
+    #[cfg(test)]
+    pub fn reopen(&self) -> StorageResult<Self> {
+        Self::with_backend(self.backend.clone())
+    }
+
+    /// Load the settings document from the backend into a new handle.
+    fn with_backend(backend: Backend) -> StorageResult<Self> {
+        let settings = read_settings(&backend)?;
         Ok(Self {
-            settings_path: Arc::new(settings_path),
+            backend,
             settings: Arc::new(Mutex::new(settings)),
         })
     }
@@ -63,135 +104,52 @@ impl Storage {
             .cloned()
     }
 
-    /// Read a consistent, independent snapshot of the persisted settings.
+    /// Read a fresh, independent copy of the persisted settings.
     pub fn snapshot(&self) -> StorageResult<Self> {
-        let _file_lock = self.lock_settings_file()?;
-        let settings = read_settings(&self.settings_path)?;
-        Ok(Self {
-            settings_path: self.settings_path.clone(),
-            settings: Arc::new(Mutex::new(settings)),
-        })
+        Self::with_backend(self.backend.clone())
     }
 
-    /// Persist one or more settings, merging with the latest file contents.
+    /// Persist one or more settings, merging with the latest stored document.
     pub fn set_settings(&self, values: &[(&str, &str, &str)]) -> StorageResult<()> {
         if values.is_empty() {
             return Ok(());
         }
 
         let mut settings = lock(&self.settings);
-        let _file_lock = self.lock_settings_file()?;
-        let mut latest = read_settings(&self.settings_path)?;
+        let mut latest = read_settings(&self.backend)?;
         for (namespace, key, value) in values {
             latest
                 .entry((*namespace).to_owned())
                 .or_default()
                 .insert((*key).to_owned(), (*value).to_owned());
         }
-        self.persist(&latest)?;
+        let document = serde_json::to_string(&latest).map_err(StorageError::SerializeSettings)?;
+        self.backend.set(NAMESPACE, SETTINGS_KEY, &document)?;
         *settings = latest;
         Ok(())
     }
 
-    /// Read a secret from the operating system's credential store.
-    /// `namespace` maps to the credential-store service; `key` maps to its account.
-    pub fn get_secret(&self, namespace: &str, key: &str) -> StorageResult<Option<String>> {
-        credentials::get(namespace, key).map_err(Into::into)
+    /// Read a secret stored under `key`.
+    pub fn get_secret(&self, key: &str) -> StorageResult<Option<String>> {
+        self.backend.get(NAMESPACE, key)
     }
 
-    /// Store a secret in the operating system's credential store.
-    pub fn set_secret(&self, namespace: &str, key: &str, secret: &str) -> StorageResult<()> {
-        credentials::set(namespace, key, secret).map_err(Into::into)
+    /// Store a secret under `key`.
+    pub fn set_secret(&self, key: &str, secret: &str) -> StorageResult<()> {
+        self.backend.set(NAMESPACE, key, secret)
     }
 
-    /// Delete a secret from the operating system's credential store.
-    pub fn delete_secret(&self, namespace: &str, key: &str) -> StorageResult<()> {
-        credentials::delete(namespace, key).map_err(Into::into)
-    }
-
-    /// Atomically write the settings map to disk via a temporary file.
-    fn persist(&self, settings: &SettingsMap) -> StorageResult<()> {
-        let contents =
-            serde_json::to_vec_pretty(settings).map_err(StorageError::SerializeSettings)?;
-        let (temporary_path, mut file) = loop {
-            let sequence = NEXT_TEMP_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let temporary_path = self.settings_path.with_extension(format!(
-                "{}.{}.tmp",
-                std::process::id(),
-                sequence
-            ));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary_path)
-            {
-                Ok(file) => break (temporary_path, file),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(source) => {
-                    return Err(StorageError::CreateTemporarySettingsFile {
-                        path: temporary_path,
-                        source,
-                    });
-                }
-            }
-        };
-
-        if let Err(error) = file.write_all(&contents).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = std::fs::remove_file(&temporary_path);
-            return Err(StorageError::WriteTemporarySettingsFile {
-                path: temporary_path,
-                source: error,
-            });
-        }
-        drop(file);
-
-        if let Err(error) = std::fs::rename(&temporary_path, self.settings_path.as_path()) {
-            let _ = std::fs::remove_file(&temporary_path);
-            return Err(StorageError::ReplaceSettings {
-                path: self.settings_path.as_path().to_path_buf(),
-                source: error,
-            });
-        }
-        Ok(())
-    }
-
-    /// Open and exclusively lock the settings lock file.
-    fn lock_settings_file(&self) -> StorageResult<File> {
-        let lock_path = self.settings_path.with_extension("json.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|source| StorageError::OpenSettingsLock {
-                path: lock_path,
-                source,
-            })?;
-        file.lock_exclusive()
-            .map_err(|source| StorageError::LockSettings {
-                path: self.settings_path.as_path().to_path_buf(),
-                source,
-            })?;
-        Ok(file)
+    /// Delete the secret stored under `key`.
+    pub fn delete_secret(&self, key: &str) -> StorageResult<()> {
+        self.backend.delete(NAMESPACE, key)
     }
 }
 
-/// Read and parse the settings file, returning empty settings if absent.
-fn read_settings(path: &Path) -> StorageResult<SettingsMap> {
-    match std::fs::read(path) {
-        Ok(contents) => {
-            serde_json::from_slice(&contents).map_err(|source| StorageError::ParseSettings {
-                path: path.to_path_buf(),
-                source,
-            })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SettingsMap::new()),
-        Err(source) => Err(StorageError::ReadSettings {
-            path: path.to_path_buf(),
-            source,
-        }),
+/// Read and parse the settings document, returning empty settings if absent.
+fn read_settings(backend: &Backend) -> StorageResult<SettingsMap> {
+    match backend.get(NAMESPACE, SETTINGS_KEY)? {
+        Some(document) => serde_json::from_str(&document).map_err(StorageError::ParseSettings),
+        None => Ok(SettingsMap::new()),
     }
 }
 
@@ -205,18 +163,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rstest::{fixture, rstest};
-    use tempfile::TempDir;
 
-    #[fixture]
-    fn settings_dir() -> TempDir {
-        tempfile::tempdir().expect("create isolated settings directory")
-    }
-
-    #[rstest]
-    fn settings_round_trip_and_keep_namespaces_separate(settings_dir: TempDir) {
-        let path = settings_dir.path().join("settings.json");
-        let storage = Storage::open_at(path.clone()).unwrap();
+    #[test]
+    fn settings_round_trip_and_keep_namespaces_separate() {
+        let storage = Storage::in_memory();
         storage
             .set_settings(&[("one", "value", "first"), ("two", "value", "second")])
             .unwrap();
@@ -224,7 +174,7 @@ mod tests {
             .set_settings(&[("one", "value", "updated")])
             .unwrap();
 
-        let reopened = Storage::open_at(path.clone()).unwrap();
+        let reopened = storage.reopen().unwrap();
         assert_eq!(
             reopened.get_setting("one", "value").as_deref(),
             Some("updated")
@@ -235,16 +185,15 @@ mod tests {
         );
     }
 
-    #[rstest]
-    fn independently_opened_stores_merge_against_latest_file(settings_dir: TempDir) {
-        let path = settings_dir.path().join("settings.json");
-        let first = Storage::open_at(path.clone()).unwrap();
-        let second = Storage::open_at(path.clone()).unwrap();
+    #[test]
+    fn independently_opened_handles_merge_against_the_latest_document() {
+        let first = Storage::in_memory();
+        let second = first.reopen().unwrap();
 
         first.set_settings(&[("one", "value", "first")]).unwrap();
         second.set_settings(&[("two", "value", "second")]).unwrap();
 
-        let reopened = Storage::open_at(path.clone()).unwrap();
+        let reopened = first.reopen().unwrap();
         assert_eq!(
             reopened.get_setting("one", "value").as_deref(),
             Some("first")
@@ -255,39 +204,33 @@ mod tests {
         );
     }
 
-    #[rstest]
-    fn open_at_creates_and_uses_the_supplied_nested_path(settings_dir: TempDir) {
-        let path = settings_dir.path().join("custom").join("settings.json");
-        let storage = Storage::open_at(path.clone()).unwrap();
-        storage
-            .set_settings(&[("custom", "location", "preserved")])
-            .unwrap();
+    #[test]
+    fn secrets_are_separate_from_settings_and_can_be_deleted() {
+        let storage = Storage::in_memory();
+        storage.set_secret("Token", "s3cret").unwrap();
+        storage.set_settings(&[("a", "b", "c")]).unwrap();
 
-        let reopened = Storage::open_at(path.clone()).unwrap();
         assert_eq!(
-            reopened.get_setting("custom", "location").as_deref(),
-            Some("preserved")
+            storage.get_secret("Token").unwrap().as_deref(),
+            Some("s3cret")
         );
+        storage.delete_secret("Token").unwrap();
+        assert_eq!(storage.get_secret("Token").unwrap(), None);
+        assert_eq!(storage.get_setting("a", "b").as_deref(), Some("c"));
     }
 
-    #[rstest]
-    fn malformed_settings_report_a_typed_parse_error(settings_dir: TempDir) {
-        let path = settings_dir.path().join("settings.json");
-        std::fs::write(&path, "not valid json").unwrap();
+    #[test]
+    fn malformed_settings_report_a_typed_parse_error() {
+        let storage = Storage::in_memory();
+        storage
+            .backend
+            .set(NAMESPACE, SETTINGS_KEY, "not valid json")
+            .unwrap();
 
-        let error = match Storage::open_at(path.clone()) {
-            Err(error) => error,
+        match storage.reopen() {
+            Err(StorageError::ParseSettings(source)) => assert!(source.is_syntax()),
+            Err(error) => panic!("expected settings parse error, got {error:?}"),
             Ok(_) => panic!("malformed settings should fail to open"),
-        };
-        match error {
-            StorageError::ParseSettings {
-                path: error_path,
-                source,
-            } => {
-                assert_eq!(error_path, path);
-                assert!(source.is_syntax());
-            }
-            error => panic!("expected settings parse error, got {error:?}"),
         }
     }
 }

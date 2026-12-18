@@ -5,7 +5,7 @@ use super::status::{AppStatus, StatusReporter};
 
 /// Run the bot without a window, stopping on Ctrl+C.
 pub(super) fn run() -> Result<()> {
-    let storage = super::storage::open()?;
+    let storage = crate::modules::storage::Storage::open()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -11,8 +11,8 @@ This is a single Rust binary organized as a modular monolith. `application` comp
 - `src/adapters/discord/` — Discord gateway, slash commands, voice connection, and conversion between Discord/Songbird audio and the shared audio interface.
 - `src/adapters/spotify/` — Spotify Connect discovery, pairing, credentials, player/session lifecycle, and conversion of Spotify audio into the shared audio interface.
 - `src/modules/audio/` — provider contract and provider-neutral audio bridge/reader. It must not depend on Discord, Spotify, Songbird, or librespot.
-- `src/modules/storage/` — application settings persistence and storage errors. Credential material is delegated to the platform credential boundary.
-- `src/platform/` — operating-system paths, environment access, secure credential storage, and logging. It must not depend on application adapters.
+- `src/modules/storage/` — the single persistence layer: secrets and the JSON settings document, all kept in the OS credential store through the platform credential boundary. The application has no config files or environment-variable configuration.
+- `src/platform/` — operating-system paths, command-line arguments, secure credential storage, and logging. It must not depend on application adapters.
 
 ## Dependency rules
 

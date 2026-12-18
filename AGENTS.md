@@ -30,7 +30,7 @@ git diff --check
 - Keep module ownership and dependency direction consistent with `docs/architecture.md`.
 - Never log or expose Discord tokens, Spotify credentials, or interaction tokens. Use the platform credential boundary for secrets.
 - The bot runs only locally on the owner's machine; use upstream `librespot-discovery` unpatched.
-- Do not edit generated `target/` output or commit `.env` files, credentials, or other secrets. Update `Cargo.lock` through Cargo when dependency resolution changes.
+- Do not edit generated `target/` output or commit credentials or other secrets. All configuration lives in the OS credential store through `modules/storage`; do not add config files, `.env` loading or environment-variable settings. Update `Cargo.lock` through Cargo when dependency resolution changes.
 - Do not disable tests or weaken assertions to make a validation command pass.
 
 ## Completion checks

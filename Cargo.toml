@@ -1,15 +1,13 @@
 [package]
 name = "voice-room-bot"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 publish = false
 license = "MIT"
 
 [dependencies]
 anyhow = "1"
-dotenvy = "0.15"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11"] }
-fs2 = "0.4"
 futures-util = "0.3"
 librespot-core = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
 librespot-connect = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }

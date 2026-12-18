@@ -8,7 +8,9 @@ Play Spotify into a Discord voice channel, controlled from the Spotify app you a
 The bot shows up in Spotify as a **Spotify Connect speaker**. Pick it like you would a TV or smart speaker, then run `/join` in Discord: whatever you play is streamed straight into your voice channel. Playlists, skip, seek and volume all stay in Spotify. No virtual audio cables, no desktop capture, no FFmpeg.
 
 <p align="center">
-  <img src="docs/images/control-panel.png" alt="Voice Room Bot desktop control panel" width="420">
+  <img src="docs/images/control-panel.png" alt="Dashboard" width="400">
+  &nbsp;
+  <img src="docs/images/settings.png" alt="Settings" width="400">
 </p>
 
 ## Features
@@ -16,7 +18,7 @@ The bot shows up in Spotify as a **Spotify Connect speaker**. Pick it like you w
 - 🎧 **Spotify Connect receiver**: appears on your local network as a playback device.
 - 🔊 **Direct audio streaming** into one Discord voice channel through Songbird.
 - 🖥️ **Small desktop control panel** to start, stop and configure the bot, plus a `--headless` mode.
-- 🔐 **Secrets stay in Windows Credential Manager**: Discord token and Spotify session are never written to plain files.
+- 🔐 **Everything stored in Windows Credential Manager**: token, Spotify session and settings, encrypted for your Windows account. No config files.
 - 👥 **Allow-list**: only the Discord user IDs you configure can control the bot.
 - 📜 **Daily rotating log files** for troubleshooting.
 
@@ -24,18 +26,18 @@ The bot shows up in Spotify as a **Spotify Connect speaker**. Pick it like you w
 
 - Windows 10/11 (x64)
 - **Spotify Premium** (Spotify Connect requires it)
-- A Discord bot application (free, see below)
+- A Discord bot application (free, see the [usage guide](docs/usage.md))
 - The bot and your Spotify app on the **same local network**
 
-## Quick start
+## Usage
 
-1. **Download** `voice-room-bot.exe` from the [latest release](https://github.com/BearingMe/spotify-discord-bot/releases/latest).
-2. **Create a Discord bot** in the [Developer Portal](https://discord.com/developers/applications) and copy its token.
-3. **Invite it** to your server with the `bot` and `applications.commands` scopes and the *View Channels*, *Connect* and *Speak* permissions.
-4. **Run the exe**, open **Settings**, and enter the bot token and your Discord user ID (enable Developer Mode in Discord → right-click your name → *Copy User ID*).
-5. Click **Start bot**. Allow it through Windows Firewall for **private networks** when prompted.
-6. In Spotify, open the device picker and choose **Discord Music Receiver**.
-7. Join a voice channel in Discord and run `/join`. Press play in Spotify.
+1. **Download** `voice-room-bot.exe` from the [latest release](https://github.com/BearingMe/spotify-discord-bot/releases/latest) and run it.
+2. **Settings** tab: enter your Discord bot token and your Discord user ID, then **Save settings**.
+3. **Dashboard** tab: click **Start bot** and allow it through the firewall on private networks.
+4. In **Spotify**, pick **Discord Music Receiver** from the device list.
+5. In **Discord**, join a voice channel, run `/join`, and press play in Spotify.
+
+New to Discord bots? The [usage guide](docs/usage.md) walks through creating the bot, inviting it, and finding each ID.
 
 ## Commands
 
@@ -49,30 +51,19 @@ Only allow-listed users can run commands. The bot serves one voice channel at a 
 
 ## Configuration
 
-Everything can be set from the **Settings** panel. Alternatively, copy [`.env.example`](.env.example) to `.env` next to the exe (useful for headless mode). Saved settings take precedence over environment variables.
-
-| Variable                | Description                                                      |
-|-------------------------|------------------------------------------------------------------|
-| `DISCORD_TOKEN`         | Discord bot token.                                               |
-| `BOT_CONTROL_USER_IDS`  | Comma-separated Discord user IDs allowed to control the bot.     |
-| `SPOTIFY_DEVICE_NAME`   | Name shown in Spotify (default `Discord Music Receiver`).       |
-| `DISCORD_GUILD_ID`      | Optional server ID for instant slash-command registration.       |
-| `RUST_LOG`              | Log filter, e.g. `warn,voice_room_bot=debug`.                    |
-
-Run without the window with `voice-room-bot.exe --headless` (Ctrl+C to stop).
+Everything is set from the **Settings** tab; see the [usage guide](docs/usage.md#4-fill-in-settings) for what each field means. There are no config files or environment variables to manage. To run without the window, configure it once in the app, then start it with `--headless`.
 
 ### Where data is stored
 
-- **Secrets** (Discord token, Spotify session): Windows Credential Manager
-- **Settings and Spotify device ID**: `%APPDATA%\VoiceRoomBot`
-- **Logs** (rotated daily, last 7 kept): `%LOCALAPPDATA%\VoiceRoomBot\Logs`
+- **Everything you configure** (Discord token, Spotify session, settings): Windows Credential Manager, under entries ending in `.VoiceRoomBot`. Credential Manager encrypts them for your Windows account, and they persist across restarts and updates.
+- **Logs** (rotated daily, last 7 kept): `%APPDATA%\VoiceRoomBot\Logs`
 
 ## Troubleshooting
 
 - **The receiver doesn't appear in Spotify**: make sure both devices are on the same network, and that VPNs, guest Wi-Fi isolation or the firewall aren't blocking mDNS.
 - **The bot joins but is silent**: check that it has the *Speak* permission in that channel.
-- **Slash commands don't show up**: global commands can take a while to appear; set `DISCORD_GUILD_ID` for instant registration.
-- **Need to re-pair Spotify**: use **Forget Spotify pairing** in Settings, restart the bot and select it again in Spotify.
+- **Slash commands don't show up**: global commands can take a while to appear; set a **Server ID** in Settings for instant registration.
+- **Need to re-pair Spotify**: click **Forget** next to *Pairing* in Settings, restart the bot and select it again in Spotify.
 
 ## Building from source
 
@@ -85,6 +76,10 @@ cargo test
 ```
 
 The exe is written to `target\release\voice-room-bot.exe`. Pushing a `v*` tag builds it in CI and publishes a GitHub release. See [`docs/architecture.md`](docs/architecture.md) for how the code is organized.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
 ## License
 

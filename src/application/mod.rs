@@ -18,14 +18,18 @@ use crate::{
 pub mod config;
 mod headless;
 pub mod status;
-mod storage;
 pub mod ui;
 
 use self::{config::AppConfig, status::StatusReporter};
 
 /// Initialize logging and start headless or GUI mode based on the arguments.
 pub fn entry() -> Result<()> {
-    let logging_guard = crate::platform::initialize();
+    // Logging is not up yet, so a settings read failure here just means default levels.
+    let log_filter = Storage::open()
+        .map(|storage| config::LogLevel::load(&storage))
+        .unwrap_or_default()
+        .filter_spec();
+    let logging_guard = crate::platform::initialize(&log_filter);
     let headless = crate::platform::environment::has_argument("--headless");
     info!(
         version = env!("CARGO_PKG_VERSION"),

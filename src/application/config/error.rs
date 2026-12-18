@@ -8,10 +8,12 @@ use crate::modules::storage::StorageError;
 pub enum ConfigError {
     #[error("Discord bot token cannot be empty")]
     EmptyDiscordToken,
-    #[error("Discord bot token is missing; set it in Settings or DISCORD_TOKEN")]
+    #[error("Discord bot token is missing; set it in Settings")]
     MissingDiscordToken,
     #[error("Spotify Connect device name cannot be empty")]
     EmptySpotifyDeviceName,
+    #[error("Spotify Connect device name must be at most {max} characters")]
+    SpotifyDeviceNameTooLong { max: usize },
     #[error("Discord guild ID must be numeric")]
     InvalidGuildId(#[source] ParseIntError),
     #[error("invalid Discord user ID: {id}")]

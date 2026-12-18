@@ -11,20 +11,9 @@ pub(crate) enum PathError {
     #[cfg(not(windows))]
     #[error("could not determine the application settings directory")]
     ConfigDirectoryUnavailable,
-    #[error("could not determine the application log directory")]
-    LogDirectoryUnavailable,
-    #[error("APPDATA is unavailable; the Spotify receiver requires a Windows user profile")]
-    RoamingAppDataUnavailable,
 }
 
-/// Return the APPDATA directory, failing when it is unset.
-pub(crate) fn roaming_app_data_dir() -> Result<PathBuf, PathError> {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .ok_or(PathError::RoamingAppDataUnavailable)
-}
-
-/// Return the platform config directory for settings.
+/// Return the per-user application data directory (APPDATA on Windows).
 pub(crate) fn config_dir() -> Result<PathBuf, PathError> {
     #[cfg(windows)]
     let root = std::env::var_os("APPDATA")
@@ -40,42 +29,14 @@ pub(crate) fn config_dir() -> Result<PathBuf, PathError> {
     Ok(root)
 }
 
-/// Return the platform log directory.
+/// Return the log directory, kept next to the settings file under the config directory.
 pub(crate) fn log_dir() -> Result<PathBuf, PathError> {
-    #[cfg(windows)]
-    let root = non_empty_env_path("LOCALAPPDATA").ok_or(PathError::LogDirectoryUnavailable)?;
-
-    #[cfg(target_os = "macos")]
-    let root = non_empty_env_path("HOME")
-        .map(|home| home.join("Library").join("Logs").join("VoiceRoomBot"))
-        .ok_or(PathError::LogDirectoryUnavailable)?;
-
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let root = non_empty_env_path("XDG_STATE_HOME")
-        .or_else(|| non_empty_env_path("HOME").map(|home| home.join(".local").join("state")))
-        .ok_or(PathError::LogDirectoryUnavailable)?;
-
-    #[cfg(target_os = "macos")]
-    {
-        Ok(root)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(log_dir_under(&root))
-    }
+    Ok(log_dir_under(&config_dir()?))
 }
 
-/// Build the log directory under the given state root.
+/// Build the log directory under the given config root.
 fn log_dir_under(root: &Path) -> PathBuf {
     root.join("VoiceRoomBot").join("Logs")
-}
-
-/// Read an environment variable as a path, ignoring empty values.
-fn non_empty_env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -83,8 +44,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn log_directory_is_scoped_under_the_platform_state_root() {
-        let root = PathBuf::from("user-state");
+    fn log_directory_sits_next_to_the_settings_under_the_config_root() {
+        let root = PathBuf::from("user-config");
         assert_eq!(log_dir_under(&root), root.join("VoiceRoomBot").join("Logs"));
     }
 }

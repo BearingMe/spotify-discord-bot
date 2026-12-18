@@ -1,23 +1,75 @@
 use std::collections::HashSet;
 
-use tracing::warn;
-
 mod error;
 pub use error::{ConfigError, ConfigResult};
 
-use crate::{
-    adapters::discord::DiscordConfig, modules::storage::Storage,
-    platform::environment::non_empty_var,
-};
+use crate::{adapters::discord::DiscordConfig, modules::storage::Storage};
 
-const DISCORD_NAMESPACE: &str = "VoiceRoomBot";
 const DISCORD_TOKEN_KEY: &str = "Discord Bot Token";
+/// Longest Spotify Connect device name accepted, in characters.
+pub const MAX_SPOTIFY_DEVICE_NAME_CHARS: usize = 100;
+
+/// Log verbosity chosen in Settings; dependencies always stay at `warn` or quieter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub const ALL: [LogLevel; 5] = [
+        LogLevel::Error,
+        LogLevel::Warn,
+        LogLevel::Info,
+        LogLevel::Debug,
+        LogLevel::Trace,
+    ];
+
+    /// Lowercase name used in the settings file and the dropdown.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Error => "error",
+            LogLevel::Warn => "warn",
+            LogLevel::Info => "info",
+            LogLevel::Debug => "debug",
+            LogLevel::Trace => "trace",
+        }
+    }
+
+    /// Parse a saved level name, ignoring case.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|level| level.as_str().eq_ignore_ascii_case(value.trim()))
+    }
+
+    /// Tracing filter for this level: the app at this level, dependencies at `warn` or quieter.
+    pub fn filter_spec(self) -> String {
+        match self {
+            LogLevel::Error => "error".to_owned(),
+            level => format!("warn,voice_room_bot={}", level.as_str()),
+        }
+    }
+
+    /// Read the saved log level, defaulting to `info`.
+    pub fn load(storage: &Storage) -> Self {
+        storage
+            .get_setting("logging", "level")
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or_default()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub guild_scope: String,
     pub control_user_ids: String,
     pub spotify_device_name: String,
+    pub log_level: LogLevel,
     baseline: SettingsBaseline,
 }
 
@@ -26,6 +78,7 @@ struct SettingsBaseline {
     guild_scope: String,
     control_user_ids: String,
     spotify_device_name: String,
+    log_level: LogLevel,
 }
 
 impl Settings {
@@ -35,58 +88,46 @@ impl Settings {
         if token.is_empty() {
             return Err(ConfigError::EmptyDiscordToken);
         }
-        storage.set_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY, token)?;
+        storage.set_secret(DISCORD_TOKEN_KEY, token)?;
         Ok(())
     }
 
     /// Remove the saved Discord bot token from the secret store.
     pub fn delete_discord_token(storage: &Storage) -> ConfigResult<()> {
-        storage.delete_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY)?;
+        storage.delete_secret(DISCORD_TOKEN_KEY)?;
         Ok(())
     }
 
-    /// Report whether a Discord token is saved or provided by the environment.
+    /// Report whether a Discord token is saved.
     pub fn has_discord_token(storage: &Storage) -> ConfigResult<bool> {
-        let fallback_token = non_empty_var("DISCORD_TOKEN");
-        let stored_token = match storage.get_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY) {
-            Ok(token) => token,
-            Err(error) if fallback_token.is_some() => {
-                warn!(error = %crate::platform::format_error_chain(&error), "Could not read the saved Discord token; using DISCORD_TOKEN fallback");
-                None
-            }
-            Err(error) => return Err(error.into()),
-        };
-        Ok(stored_token
-            .filter(|token| !token.trim().is_empty())
-            .is_some()
-            || fallback_token
-                .filter(|token| !token.trim().is_empty())
-                .is_some())
+        Ok(storage
+            .get_secret(DISCORD_TOKEN_KEY)?
+            .is_some_and(|token| !token.trim().is_empty()))
     }
 
-    /// Read settings from storage, falling back to environment variables and defaults.
+    /// Read settings from storage, using defaults for anything not saved yet.
     pub fn load(storage: &Storage) -> Self {
         let guild_scope = storage
             .get_setting("discord", "guild_id")
-            .or_else(|| non_empty_var("DISCORD_GUILD_ID"))
             .unwrap_or_default();
         let control_user_ids = storage
             .get_setting("discord", "control_user_ids")
-            .or_else(|| non_empty_var("BOT_CONTROL_USER_IDS"))
             .unwrap_or_default();
         let spotify_device_name = storage
             .get_setting("spotify", "device_name")
-            .or_else(|| non_empty_var("SPOTIFY_DEVICE_NAME"))
             .unwrap_or_else(|| "Discord Music Receiver".to_owned());
+        let log_level = LogLevel::load(storage);
         Self {
             baseline: SettingsBaseline {
                 guild_scope: guild_scope.clone(),
                 control_user_ids: control_user_ids.clone(),
                 spotify_device_name: spotify_device_name.clone(),
+                log_level,
             },
             guild_scope,
             control_user_ids,
             spotify_device_name,
+            log_level,
         }
     }
 
@@ -99,6 +140,11 @@ impl Settings {
     pub fn validate(&self) -> ConfigResult<()> {
         if self.spotify_device_name.trim().is_empty() {
             return Err(ConfigError::EmptySpotifyDeviceName);
+        }
+        if self.spotify_device_name.trim().chars().count() > MAX_SPOTIFY_DEVICE_NAME_CHARS {
+            return Err(ConfigError::SpotifyDeviceNameTooLong {
+                max: MAX_SPOTIFY_DEVICE_NAME_CHARS,
+            });
         }
         validate_discord_settings(&self.guild_scope, &self.control_user_ids)?;
         Ok(())
@@ -117,11 +163,15 @@ impl Settings {
         if self.spotify_device_name != self.baseline.spotify_device_name {
             updates.push(("spotify", "device_name", self.spotify_device_name.trim()));
         }
+        if self.log_level != self.baseline.log_level {
+            updates.push(("logging", "level", self.log_level.as_str()));
+        }
         storage.set_settings(&updates)?;
         self.baseline = SettingsBaseline {
             guild_scope: self.guild_scope.clone(),
             control_user_ids: self.control_user_ids.clone(),
             spotify_device_name: self.spotify_device_name.clone(),
+            log_level: self.log_level,
         };
         Ok(())
     }
@@ -133,19 +183,10 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Build the runtime config from the stored or environment token and settings.
+    /// Build the runtime config from the saved token and settings.
     pub fn load(storage: &Storage) -> ConfigResult<Self> {
-        let fallback_token = non_empty_var("DISCORD_TOKEN");
-        let stored_token = match storage.get_secret(DISCORD_NAMESPACE, DISCORD_TOKEN_KEY) {
-            Ok(token) => token,
-            Err(error) if fallback_token.is_some() => {
-                warn!(error = %crate::platform::format_error_chain(&error), "Could not read the saved Discord token; using DISCORD_TOKEN fallback");
-                None
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let token = stored_token
-            .or(fallback_token)
+        let token = storage
+            .get_secret(DISCORD_TOKEN_KEY)?
             .filter(|token| !token.trim().is_empty())
             .ok_or(ConfigError::MissingDiscordToken)?;
 
@@ -207,18 +248,11 @@ fn parse_control_user_ids(value: &str) -> ConfigResult<HashSet<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rstest::{fixture, rstest};
-    use tempfile::TempDir;
-
-    #[fixture]
-    fn settings_dir() -> TempDir {
-        tempfile::tempdir().expect("create isolated application settings directory")
-    }
+    use rstest::rstest;
 
     #[rstest]
-    fn fresh_settings_include_changes_from_another_instance(settings_dir: TempDir) {
-        let path = settings_dir.path().join("settings.json");
-        let first = Storage::open_at(path.clone()).unwrap();
+    fn fresh_settings_include_changes_from_another_instance() {
+        let first = Storage::in_memory();
         first
             .set_settings(&[
                 ("discord", "guild_id", "100"),
@@ -226,7 +260,7 @@ mod tests {
                 ("spotify", "device_name", "Old receiver"),
             ])
             .unwrap();
-        let second = Storage::open_at(path.clone()).unwrap();
+        let second = first.reopen().unwrap();
         first
             .set_settings(&[
                 ("discord", "guild_id", "101"),
@@ -247,9 +281,8 @@ mod tests {
     }
 
     #[rstest]
-    fn stale_settings_form_only_saves_fields_the_user_changed(settings_dir: TempDir) {
-        let path = settings_dir.path().join("settings.json");
-        let storage = Storage::open_at(path.clone()).unwrap();
+    fn stale_settings_form_only_saves_fields_the_user_changed() {
+        let storage = Storage::in_memory();
         storage
             .set_settings(&[
                 ("discord", "guild_id", "100"),
@@ -265,7 +298,7 @@ mod tests {
         stale_form.spotify_device_name = "New receiver".to_owned();
         stale_form.save(&storage).unwrap();
 
-        let reopened = Storage::open_at(path.clone()).unwrap();
+        let reopened = storage.reopen().unwrap();
         assert_eq!(
             reopened.get_setting("discord", "guild_id").as_deref(),
             Some("101")
@@ -307,23 +340,21 @@ mod tests {
     }
 
     #[rstest]
-    fn fresh_settings_preserve_storage_error_types_and_sources(settings_dir: TempDir) {
-        let path = settings_dir.path().join("settings.json");
-        let storage = Storage::open_at(path.clone()).unwrap();
-        std::fs::write(&path, "not valid json").unwrap();
+    fn fresh_settings_preserve_storage_error_types_and_sources() {
+        let storage = Storage::in_memory();
+        storage.set_secret("Settings", "not valid json").unwrap();
 
         let error = Settings::load_fresh(&storage).unwrap_err();
         assert!(matches!(
             &error,
-            ConfigError::Storage(crate::modules::storage::StorageError::ParseSettings { .. })
+            ConfigError::Storage(crate::modules::storage::StorageError::ParseSettings(_))
         ));
         assert!(std::error::Error::source(&error).is_some());
     }
 
     #[rstest]
-    fn blank_spotify_device_name_has_a_distinct_error(settings_dir: TempDir) {
-        let path = settings_dir.path().join("settings.json");
-        let storage = Storage::open_at(path).unwrap();
+    fn blank_spotify_device_name_has_a_distinct_error() {
+        let storage = Storage::in_memory();
         storage
             .set_settings(&[("discord", "control_user_ids", "123")])
             .unwrap();
@@ -334,5 +365,76 @@ mod tests {
             settings.validate(),
             Err(ConfigError::EmptySpotifyDeviceName)
         ));
+    }
+
+    #[rstest]
+    fn device_names_over_the_limit_are_rejected() {
+        let storage = Storage::in_memory();
+        let mut settings = Settings::load(&storage);
+        settings.control_user_ids = "1".to_owned();
+        settings.spotify_device_name = "\u{e9}".repeat(MAX_SPOTIFY_DEVICE_NAME_CHARS);
+        assert!(settings.validate().is_ok());
+        settings.spotify_device_name.push('x');
+        assert!(matches!(
+            settings.validate(),
+            Err(ConfigError::SpotifyDeviceNameTooLong { max: 100 })
+        ));
+    }
+
+    #[rstest]
+    fn log_level_round_trips_and_maps_to_a_filter() {
+        let storage = Storage::in_memory();
+        let mut settings = Settings::load(&storage);
+        assert_eq!(settings.log_level, LogLevel::Info);
+        settings.control_user_ids = "1".to_owned();
+        settings.log_level = LogLevel::Debug;
+        settings.save(&storage).unwrap();
+
+        let reopened = storage.reopen().unwrap();
+        assert_eq!(LogLevel::load(&reopened), LogLevel::Debug);
+        assert_eq!(LogLevel::Debug.filter_spec(), "warn,voice_room_bot=debug");
+        assert_eq!(LogLevel::Error.filter_spec(), "error");
+        assert_eq!(LogLevel::parse("TRACE"), Some(LogLevel::Trace));
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    #[test]
+    fn token_is_saved_trimmed_and_can_be_forgotten() {
+        let storage = Storage::in_memory();
+        assert!(!Settings::has_discord_token(&storage).unwrap());
+        assert!(matches!(
+            Settings::save_discord_token(&storage, "   "),
+            Err(ConfigError::EmptyDiscordToken)
+        ));
+
+        Settings::save_discord_token(&storage, "  abc  ").unwrap();
+        assert!(Settings::has_discord_token(&storage).unwrap());
+        assert_eq!(
+            storage.get_secret(DISCORD_TOKEN_KEY).unwrap().as_deref(),
+            Some("abc")
+        );
+
+        Settings::delete_discord_token(&storage).unwrap();
+        assert!(!Settings::has_discord_token(&storage).unwrap());
+    }
+
+    #[test]
+    fn app_config_requires_a_saved_token() {
+        let storage = Storage::in_memory();
+        storage
+            .set_settings(&[("discord", "control_user_ids", "1")])
+            .unwrap();
+        assert!(matches!(
+            AppConfig::load(&storage),
+            Err(ConfigError::MissingDiscordToken)
+        ));
+
+        Settings::save_discord_token(&storage, "abc").unwrap();
+        let config = AppConfig::load(&storage).unwrap();
+        assert_eq!(config.spotify_device_name, "Discord Music Receiver");
     }
 }

@@ -24,7 +24,7 @@ use crate::modules::{
 
 use super::{
     credentials::{load_saved_credentials, store_credentials},
-    device::{data_dir, load_or_create_device_id},
+    device::load_or_create_device_id,
     player::start_spirc,
     shutdown::{future_or_shutdown, wait_for_optional_task},
 };
@@ -59,10 +59,7 @@ impl SpotifyProvider {
             return Ok(());
         }
 
-        let data_dir = data_dir()?;
-        std::fs::create_dir_all(&data_dir).context("could not create Spotify data directory")?;
-
-        let device_id = load_or_create_device_id(&data_dir)?;
+        let device_id = load_or_create_device_id(&self.storage)?;
         // Do not let librespot write its plain-text credentials.json cache;
         // persistent credentials are stored through Windows Credential Manager.
         let cache = Cache::new(None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None)

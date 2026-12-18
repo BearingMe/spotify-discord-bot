@@ -8,11 +8,10 @@ use crate::{
     adapters::spotify,
     application::{
         self,
-        config::{ConfigError, Settings},
+        config::{self, ConfigError, Settings},
         status::{AppStatus, StatusReporter},
     },
     modules::storage::Storage,
-    platform::environment::non_empty_var,
 };
 
 enum UiCommand {
@@ -30,7 +29,14 @@ enum ControllerEvent {
     Finished(Option<anyhow::Result<()>>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Dashboard,
+    Settings,
+}
+
 pub struct BotApp {
+    page: Page,
     commands: mpsc::UnboundedSender<UiCommand>,
     status: watch::Receiver<AppStatus>,
     storage: Storage,
@@ -53,6 +59,7 @@ impl BotApp {
         settings_feedback: Option<String>,
     ) -> Self {
         Self {
+            page: Page::Dashboard,
             commands,
             status,
             storage,
@@ -109,13 +116,8 @@ impl BotApp {
     fn forget_discord_token(&mut self) {
         match Settings::delete_discord_token(&self.storage) {
             Ok(()) => {
-                self.discord_token_configured = non_empty_var("DISCORD_TOKEN").is_some();
-                self.settings_feedback = Some(if self.discord_token_configured {
-                    "Stored token removed. DISCORD_TOKEN environment fallback is still configured."
-                        .into()
-                } else {
-                    "Stored Discord token removed.".into()
-                });
+                self.discord_token_configured = false;
+                self.settings_feedback = Some("Saved Discord token removed.".into());
             }
             Err(error) => {
                 self.settings_feedback = Some(format!(
@@ -158,170 +160,263 @@ impl BotApp {
     }
 }
 
+impl BotApp {
+    /// Draw the status cards, start/stop controls and recent activity.
+    fn dashboard_page(&mut self, ui: &mut egui::Ui, status: &AppStatus) {
+        ui.label("Spotify Connect audio routed to your Discord voice channel.");
+        ui.add_space(12.0);
+
+        ui.columns(2, |columns| {
+            Self::status_card(
+                &mut columns[0],
+                "DISCORD",
+                &status.discord,
+                state_color(&status.discord),
+            );
+            Self::status_card(
+                &mut columns[1],
+                "AUDIO PROVIDER",
+                &status.provider,
+                state_color(&status.provider),
+            );
+        });
+        ui.add_space(8.0);
+        Self::status_card(
+            ui,
+            "VOICE CHANNEL",
+            &status.voice,
+            if status.voice == "Not connected" {
+                egui::Color32::GRAY
+            } else {
+                GREEN
+            },
+        );
+
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            let can_start = matches!(status.phase.as_str(), "Stopped" | "Error");
+            let can_stop = matches!(status.phase.as_str(), "Starting" | "Running");
+            if ui
+                .add_enabled(can_start, egui::Button::new("Start bot"))
+                .clicked()
+            {
+                self.send(UiCommand::Start);
+            }
+            if ui
+                .add_enabled(can_stop, egui::Button::new("Stop bot"))
+                .clicked()
+            {
+                self.send(UiCommand::Stop);
+            }
+        });
+
+        if let Some(error) = &status.error {
+            ui.add_space(8.0);
+            ui.colored_label(RED, error);
+        }
+
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new("Recent activity").strong());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .max_height(140.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if status.activity.is_empty() {
+                        ui.label(egui::RichText::new("No activity yet.").weak());
+                    } else {
+                        for item in &status.activity {
+                            ui.label(item);
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(
+                "Choose playlists and control playback in the Spotify app. Use /join and /leave in Discord.",
+            )
+            .small()
+            .weak(),
+        );
+    }
+
+    /// Draw the settings form, grouped into Discord, Spotify and Logging sections.
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Changes apply the next time the bot starts.").weak());
+        ui.add_space(8.0);
+
+        section(ui, "Discord", |ui| {
+            field_grid(ui, "discord_grid", |ui| {
+                ui.label("Bot token");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.discord_token_input)
+                        .password(true)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(if self.discord_token_configured {
+                            "Saved (leave blank to keep)"
+                        } else {
+                            "Paste your bot token"
+                        }),
+                );
+                ui.end_row();
+
+                ui.label("Allowed user IDs");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.control_user_ids)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Comma-separated"),
+                );
+                ui.end_row();
+
+                ui.label("Server ID");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.guild_scope)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Optional; blank registers commands globally"),
+                );
+                ui.end_row();
+            });
+            if self.discord_token_configured && ui.small_button("Forget saved token").clicked() {
+                self.forget_discord_token();
+            }
+        });
+
+        section(ui, "Spotify", |ui| {
+            field_grid(ui, "spotify_grid", |ui| {
+                ui.label("Device name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.spotify_device_name)
+                        .desired_width(f32::INFINITY)
+                        .char_limit(config::MAX_SPOTIFY_DEVICE_NAME_CHARS),
+                );
+                ui.end_row();
+
+                ui.label("Pairing");
+                ui.horizontal(|ui| {
+                    if self.spotify_paired {
+                        ui.colored_label(GREEN, "Paired");
+                    } else {
+                        ui.label(egui::RichText::new("Not paired").weak());
+                    }
+                    if ui.small_button("Refresh").clicked() {
+                        self.refresh_spotify_pairing();
+                    }
+                    if self.spotify_paired && ui.small_button("Forget").clicked() {
+                        self.forget_spotify_pairing();
+                    }
+                });
+                ui.end_row();
+            });
+        });
+
+        section(ui, "Logging", |ui| {
+            field_grid(ui, "logging_grid", |ui| {
+                ui.label("Log level");
+                egui::ComboBox::from_id_salt("log_level")
+                    .selected_text(self.settings.log_level.as_str())
+                    .show_ui(ui, |ui| {
+                        for level in config::LogLevel::ALL {
+                            ui.selectable_value(
+                                &mut self.settings.log_level,
+                                level,
+                                level.as_str(),
+                            );
+                        }
+                    });
+                ui.end_row();
+            });
+            ui.label(
+                egui::RichText::new("Applies after restarting the app.")
+                    .small()
+                    .weak(),
+            );
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Save settings").clicked() {
+                self.save_settings();
+            }
+            if let Some(message) = &self.settings_feedback {
+                ui.label(message);
+            }
+        });
+    }
+}
+
 impl eframe::App for BotApp {
-    /// Draw one frame of the window and send any button commands.
+    /// Draw one frame: header with page tabs and status, then the selected page.
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(250));
         let status = self.status.borrow_and_update().clone();
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("Voice Room Bot");
+                ui.add_space(12.0);
+                ui.selectable_value(&mut self.page, Page::Dashboard, "Dashboard");
+                ui.selectable_value(&mut self.page, Page::Settings, "Settings");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (label, color) = match status.phase.as_str() {
-                        "Running" => ("RUNNING", egui::Color32::from_rgb(92, 196, 132)),
-                        "Starting" | "Stopping" => {
-                            ("WORKING", egui::Color32::from_rgb(235, 184, 82))
-                        }
-                        "Error" => ("ERROR", egui::Color32::from_rgb(235, 100, 100)),
+                        "Running" => ("RUNNING", GREEN),
+                        "Starting" | "Stopping" => ("WORKING", AMBER),
+                        "Error" => ("ERROR", RED),
                         _ => ("STOPPED", egui::Color32::GRAY),
                     };
                     ui.label(egui::RichText::new(label).strong().color(color));
                 });
             });
+            ui.add_space(4.0);
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.label("Spotify Connect audio routed to your Discord voice channel.");
-            ui.add_space(14.0);
-
-            ui.columns(2, |columns| {
-                Self::status_card(
-                    &mut columns[0],
-                    "DISCORD",
-                    &status.discord,
-                    state_color(&status.discord),
-                );
-                Self::status_card(
-                    &mut columns[1],
-                    "AUDIO PROVIDER",
-                    &status.provider,
-                    state_color(&status.provider),
-                );
-            });
-            ui.add_space(8.0);
-            Self::status_card(
-                ui,
-                "VOICE CHANNEL",
-                &status.voice,
-                if status.voice == "Not connected" {
-                    egui::Color32::GRAY
-                } else {
-                    egui::Color32::from_rgb(92, 196, 132)
-                },
-            );
-
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                let can_start = matches!(status.phase.as_str(), "Stopped" | "Error");
-                let can_stop = matches!(status.phase.as_str(), "Starting" | "Running");
-                if ui
-                    .add_enabled(can_start, egui::Button::new("Start bot"))
-                    .clicked()
-                {
-                    self.send(UiCommand::Start);
+                ui.add_space(6.0);
+                match self.page {
+                    Page::Dashboard => self.dashboard_page(ui, &status),
+                    Page::Settings => self.settings_page(ui),
                 }
-                if ui
-                    .add_enabled(can_stop, egui::Button::new("Stop bot"))
-                    .clicked()
-                {
-                    self.send(UiCommand::Stop);
-                }
-                ui.label(egui::RichText::new(&status.phase).weak());
-            });
-
-            if let Some(error) = &status.error {
-                ui.add_space(8.0);
-                ui.colored_label(egui::Color32::from_rgb(235, 100, 100), error);
-            }
-
-            ui.add_space(10.0);
-            egui::CollapsingHeader::new("Settings")
-                .show(ui, |ui| {
-                    ui.label("Changes apply the next time the bot starts.");
-                    ui.add_space(6.0);
-                    ui.label("Discord bot token");
-                    ui.add_sized(
-                        [ui.available_width(), 24.0],
-                        egui::TextEdit::singleline(&mut self.discord_token_input)
-                            .password(true)
-                            .hint_text("Leave blank to keep the saved token"),
-                    );
-                    ui.label(if self.discord_token_configured {
-                        "Token configured (value hidden)"
-                    } else {
-                        "No token configured"
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Save settings").clicked() {
-                            self.save_settings();
-                        }
-                        if ui.button("Forget Discord token").clicked() {
-                            self.forget_discord_token();
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    ui.label("Discord guild ID (blank registers commands globally)");
-                    ui.text_edit_singleline(&mut self.settings.guild_scope);
-                    ui.label("Authorized Discord user IDs (comma-separated)");
-                    ui.text_edit_singleline(&mut self.settings.control_user_ids);
-                    ui.add_space(6.0);
-                    ui.label("Spotify Connect device name");
-                    ui.text_edit_singleline(&mut self.settings.spotify_device_name);
-                    ui.label(if self.spotify_paired {
-                        "Spotify pairing saved securely"
-                    } else {
-                        "Spotify not paired; select the receiver in Spotify on the same network"
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Refresh pairing status").clicked() {
-                            self.refresh_spotify_pairing();
-                        }
-                        if ui.button("Forget Spotify pairing").clicked() {
-                            self.forget_spotify_pairing();
-                        }
-                    });
-                    if let Some(message) = &self.settings_feedback {
-                        ui.add_space(4.0);
-                        ui.label(message);
-                    }
-                });
-
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("Recent activity").strong());
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(92.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if status.activity.is_empty() {
-                            ui.label(egui::RichText::new("No activity yet.").weak());
-                        } else {
-                            for item in &status.activity {
-                                ui.label(item);
-                            }
-                        }
-                    });
-            });
-
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(
-                "Choose playlists and control playback in the Spotify app. Use /join and /leave in Discord.",
-            ).small().weak());
             });
         });
     }
 }
 
+const GREEN: egui::Color32 = egui::Color32::from_rgb(92, 196, 132);
+const AMBER: egui::Color32 = egui::Color32::from_rgb(235, 184, 82);
+const RED: egui::Color32 = egui::Color32::from_rgb(235, 100, 100);
+
+/// Draw a titled, framed settings section.
+fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    ui.label(egui::RichText::new(title).strong());
+    ui.add_space(2.0);
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            body(ui);
+        });
+    ui.add_space(10.0);
+}
+
+/// Lay out label/field rows in two aligned columns.
+fn field_grid(ui: &mut egui::Ui, id: &str, body: impl FnOnce(&mut egui::Ui)) {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .min_col_width(110.0)
+        .show(ui, body);
+}
+
 /// Pick a display color for a connection status value.
 fn state_color(value: &str) -> egui::Color32 {
     if value == "Connected" {
-        egui::Color32::from_rgb(92, 196, 132)
+        GREEN
     } else if value == "Connecting" || value == "Reconnecting" || value == "Starting" {
-        egui::Color32::from_rgb(235, 184, 82)
+        AMBER
     } else {
         egui::Color32::GRAY
     }
@@ -339,21 +434,19 @@ mod tests {
 
     #[test]
     fn config_feedback_includes_the_underlying_storage_cause() {
-        let error = ConfigError::Storage(StorageError::ReadSettings {
-            path: "settings.json".into(),
-            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied"),
-        });
+        let source = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let error = ConfigError::Storage(StorageError::ParseSettings(source));
 
-        assert_eq!(
-            format_config_error(error),
-            "could not read settings file settings.json: access denied"
+        assert!(
+            format_config_error(error).starts_with("could not parse saved settings: EOF"),
+            "cause chain should include the JSON error"
         );
     }
 }
 
 /// Start the bot controller thread and open the settings window.
 pub fn launch() -> Result<()> {
-    let storage = super::storage::open()?;
+    let storage = Storage::open()?;
     let settings = Settings::load(&storage);
     let (discord_token_configured, discord_status_error) =
         match Settings::has_discord_token(&storage) {

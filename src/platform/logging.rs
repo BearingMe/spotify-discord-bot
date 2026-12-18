@@ -46,10 +46,9 @@ impl Drop for LoggingGuard {
     }
 }
 
-/// Set up console and file logging and return a guard that keeps it alive.
-pub(crate) fn initialize() -> LoggingGuard {
-    dotenvy::dotenv().ok();
-    let filter = configured_filter();
+/// Set up console and file logging with the given filter and return a guard that keeps it alive.
+pub(crate) fn initialize(filter_spec: &str) -> LoggingGuard {
+    let filter = filter_from_spec(Some(filter_spec));
     let console_layer = fmt::layer()
         .with_writer(io::stderr)
         .with_ansi(io::stderr().is_terminal());
@@ -107,25 +106,13 @@ pub(crate) fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> S
     message
 }
 
-/// Build the log filter from RUST_LOG, or the defaults.
-fn configured_filter() -> EnvFilter {
-    match std::env::var("RUST_LOG") {
-        Ok(specification) => filter_from_spec(Some(&specification)),
-        Err(std::env::VarError::NotPresent) => filter_from_spec(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!("Invalid RUST_LOG filter; using the default logging levels");
-            default_filter()
-        }
-    }
-}
-
 /// Build a log filter from a spec, adding the sensitive-target block.
 fn filter_from_spec(specification: Option<&str>) -> EnvFilter {
     let filter = match specification {
         Some(specification) => match EnvFilter::try_new(specification) {
             Ok(filter) => filter,
             Err(_) => {
-                eprintln!("Invalid RUST_LOG filter; using the default logging levels");
+                eprintln!("Invalid log filter; using the default logging levels");
                 default_filter()
             }
         },
@@ -326,16 +313,12 @@ mod tests {
 
     #[test]
     fn error_chain_formatter_includes_nested_storage_causes() {
+        let source = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let expected = format!("could not parse saved settings: {source}");
         let error = crate::application::config::ConfigError::Storage(
-            crate::modules::storage::StorageError::ReadSettings {
-                path: "settings.json".into(),
-                source: io::Error::new(io::ErrorKind::PermissionDenied, "access denied"),
-            },
+            crate::modules::storage::StorageError::ParseSettings(source),
         );
 
-        assert_eq!(
-            format_error_chain(&error),
-            "could not read settings file settings.json: access denied"
-        );
+        assert_eq!(format_error_chain(&error), expected);
     }
 }
