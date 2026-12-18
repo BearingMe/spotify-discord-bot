@@ -31,6 +31,3 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
-
-[patch.crates-io]
-librespot-discovery = { path = "vendor/librespot-discovery" }

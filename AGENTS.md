@@ -22,8 +22,6 @@ cargo build --release
 cargo fmt --check
 cargo check --locked
 cargo test --locked
-cargo test --locked -p librespot-discovery --lib
-rustfmt --edition 2024 --config skip_children=true --check vendor/librespot-discovery/src/lib.rs vendor/librespot-discovery/src/server.rs
 git diff --check
 ```
 
@@ -31,10 +29,10 @@ git diff --check
 
 - Keep module ownership and dependency direction consistent with `docs/architecture.md`.
 - Never log or expose Discord tokens, Spotify credentials, or interaction tokens. Use the platform credential boundary for secrets.
-- Keep local Spotify discovery protocol/listener changes inside `vendor/librespot-discovery`; read its README and verify upstream changes before updating the vendored source.
+- The bot runs only locally on the owner's machine; use upstream `librespot-discovery` unpatched.
 - Do not edit generated `target/` output or commit `.env` files, credentials, or other secrets. Update `Cargo.lock` through Cargo when dependency resolution changes.
 - Do not disable tests or weaken assertions to make a validation command pass.
 
 ## Completion checks
 
-Run formatting, locked check, both test commands, vendored-source formatting, and `git diff --check` for code changes. Review the final diff and ensure no unrelated files or secrets are included.
+Run formatting, locked check, tests, and `git diff --check` for code changes. Review the final diff and ensure no unrelated files or secrets are included.

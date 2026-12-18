@@ -6,14 +6,13 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt;
 use librespot_connect::Spirc;
 use librespot_core::{SessionConfig, cache::Cache};
-use librespot_discovery::{Discovery, PairingAuthorization};
+use librespot_discovery::Discovery;
 use tokio::sync::watch;
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 use tracing::{info, warn};
@@ -34,10 +33,7 @@ pub(crate) struct SpotifyProvider {
     device_name: String,
     storage: Storage,
     connected: Arc<AtomicBool>,
-    pairing_authorization: PairingAuthorization,
 }
-
-const PAIRING_AUTHORIZATION_WINDOW: Duration = Duration::from_secs(60);
 
 impl SpotifyProvider {
     pub(crate) fn new(device_name: String, storage: Storage) -> Self {
@@ -45,7 +41,6 @@ impl SpotifyProvider {
             device_name,
             storage,
             connected: Arc::new(AtomicBool::new(false)),
-            pairing_authorization: PairingAuthorization::default(),
         }
     }
 
@@ -78,7 +73,6 @@ impl SpotifyProvider {
         };
         let mut discovery = Discovery::builder(device_id, session_config.client_id.clone())
             .name(self.device_name.clone())
-            .pairing_authorization(self.pairing_authorization.clone())
             .launch()
             .context("could not start Spotify LAN discovery; check mDNS and firewall settings")?;
 
@@ -218,12 +212,6 @@ impl AudioProvider for SpotifyProvider {
 
     fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
-    }
-
-    fn authorize_pairing(&self) -> bool {
-        self.pairing_authorization
-            .authorize_for(PAIRING_AUTHORIZATION_WINDOW);
-        true
     }
 
     fn start<'a>(

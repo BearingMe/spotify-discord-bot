@@ -78,7 +78,7 @@ pub(super) async fn join_command(ctx: &Context, command: &CommandInteraction, ha
                 )
             } else {
                 format!(
-                    "Joined. {} is waiting; an authorized controller must run `/pair` before selecting it in Spotify.",
+                    "Joined. {} is waiting; select it in Spotify to start playback.",
                     handler.provider.name()
                 )
             };
@@ -163,20 +163,11 @@ pub(super) async fn status_command(ctx: &Context, command: &CommandInteraction, 
         )
     } else {
         format!(
-            "{} is waiting; an authorized controller must run `/pair` before selecting it in Spotify.",
+            "{} is waiting; select it in Spotify to connect.",
             handler.provider.name()
         )
     };
     reply(ctx, command, format!("{voice_status} {provider_status}")).await;
-}
-
-pub(super) async fn pair_command(ctx: &Context, command: &CommandInteraction, handler: &Handler) {
-    let message = if handler.provider.authorize_pairing() {
-        "Spotify pairing is authorized for 60 seconds. Select the receiver in Spotify now; this authorization can be used once."
-    } else {
-        "This audio provider does not support pairing authorization."
-    };
-    reply(ctx, command, message).await;
 }
 
 pub(super) async fn reply(ctx: &Context, command: &CommandInteraction, content: impl Into<String>) {

@@ -17,7 +17,7 @@
 
 ## Test conventions
 
-- Name tests for the condition and expected behavior, such as `unauthorized_pairing_is_rejected_before_payload_parsing`.
+- Name tests for the condition and expected behavior, such as `blank_spotify_device_name_has_a_distinct_error`.
 - Use `rstest` when a fixture is reused or a set of input cases should be reported as independent tests. Keep simple setup local rather than creating a fixture for one trivial value.
 - Prefer real in-memory channels and small test implementations of local traits over a mocking framework; no general-purpose mock framework is configured.
 - Use explicit assertions for returned values and typed failures. Test error sources when preserving a cause is part of the contract.

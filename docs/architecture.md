@@ -13,7 +13,6 @@ This is a single Rust binary organized as a modular monolith. `application` comp
 - `src/modules/audio/` — provider contract and provider-neutral audio bridge/reader. It must not depend on Discord, Spotify, Songbird, or librespot.
 - `src/modules/storage/` — application settings persistence and storage errors. Credential material is delegated to the platform credential boundary.
 - `src/platform/` — operating-system paths, environment access, secure credential storage, and logging. It must not depend on application adapters.
-- `vendor/librespot-discovery/` — the locally patched upstream discovery crate. Keep Spotify discovery-specific protocol and listener changes inside this dependency boundary; do not move them into generic application modules.
 
 ## Dependency rules
 
@@ -22,7 +21,6 @@ This is a single Rust binary organized as a modular monolith. `application` comp
 - Adapters may depend on shared module contracts and required platform facilities, but the Discord and Spotify adapters must not depend on each other.
 - Shared modules must remain provider-neutral: audio behavior belongs behind `AudioProvider`/`AudioBridge`, not in Discord or Spotify-specific code.
 - Storage may use platform credential primitives; production platform code must not depend on storage or application types. Focused `#[cfg(test)]` modules may reference higher-level types when verifying cross-layer behavior.
-- The vendored discovery patch is an adapter dependency detail. Application code should use its public discovery API rather than reach into vendored internals.
 
 ## Data flow
 
@@ -31,6 +29,6 @@ This is a single Rust binary organized as a modular monolith. `application` comp
 ## External boundaries
 
 - Discord gateway and interactions are owned by `adapters/discord`.
-- Spotify Connect discovery and playback sessions are owned by `adapters/spotify`, with the local discovery HTTP implementation in the vendored crate.
+- Spotify Connect discovery and playback sessions are owned by `adapters/spotify`, using upstream `librespot-discovery`.
 - Operating-system secure credentials and application data/log paths are owned by `platform`.
 - Settings serialization and application-level storage behavior are owned by `modules/storage`.
