@@ -1,73 +1,91 @@
 # Voice Room Bot
 
-A Windows-compatible Discord voice bot written in Rust. It advertises an unofficial Spotify Connect receiver and can send its audio into one Discord voice channel.
+[![Build](https://github.com/BearingMe/spotify-discord-bot/actions/workflows/build.yml/badge.svg)](https://github.com/BearingMe/spotify-discord-bot/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/BearingMe/spotify-discord-bot)](https://github.com/BearingMe/spotify-discord-bot/releases/latest)
+
+Play Spotify into a Discord voice channel, controlled from the Spotify app you already use.
+
+The bot shows up in Spotify as a **Spotify Connect speaker**. Pick it like you would a TV or smart speaker, then run `/join` in Discord: whatever you play is streamed straight into your voice channel. Playlists, skip, seek and volume all stay in Spotify. No virtual audio cables, no desktop capture, no FFmpeg.
+
+<p align="center">
+  <img src="docs/images/control-panel.png" alt="Voice Room Bot desktop control panel" width="420">
+</p>
+
+## Features
+
+- 🎧 **Spotify Connect receiver**: appears on your local network as a playback device.
+- 🔊 **Direct audio streaming** into one Discord voice channel through Songbird.
+- 🖥️ **Small desktop control panel** to start, stop and configure the bot, plus a `--headless` mode.
+- 🔐 **Secrets stay in Windows Credential Manager**: Discord token and Spotify session are never written to plain files.
+- 👥 **Allow-list**: only the Discord user IDs you configure can control the bot.
+- 📜 **Daily rotating log files** for troubleshooting.
+
+## Requirements
+
+- Windows 10/11 (x64)
+- **Spotify Premium** (Spotify Connect requires it)
+- A Discord bot application (free, see below)
+- The bot and your Spotify app on the **same local network**
+
+## Quick start
+
+1. **Download** `voice-room-bot.exe` from the [latest release](https://github.com/BearingMe/spotify-discord-bot/releases/latest).
+2. **Create a Discord bot** in the [Developer Portal](https://discord.com/developers/applications) and copy its token.
+3. **Invite it** to your server with the `bot` and `applications.commands` scopes and the *View Channels*, *Connect* and *Speak* permissions.
+4. **Run the exe**, open **Settings**, and enter the bot token and your Discord user ID (enable Developer Mode in Discord → right-click your name → *Copy User ID*).
+5. Click **Start bot**. Allow it through Windows Firewall for **private networks** when prompted.
+6. In Spotify, open the device picker and choose **Discord Music Receiver**.
+7. Join a voice channel in Discord and run `/join`. Press play in Spotify.
 
 ## Commands
 
-- `/join` — join your voice channel and route the Spotify Connect receiver into it.
-- `/leave` — stop audio and disconnect from the current voice channel.
-- `/status` — show Spotify authentication and voice connection status.
+| Command   | What it does                                         |
+|-----------|------------------------------------------------------|
+| `/join`   | Join your voice channel and start streaming Spotify. |
+| `/leave`  | Stop audio and leave the voice channel.              |
+| `/status` | Show the Spotify and voice connection status.        |
 
-## Windows setup
+Only allow-listed users can run commands. The bot serves one voice channel at a time.
 
-1. Install [Rust](https://www.rust-lang.org/tools/install) with the MSVC toolchain, [CMake](https://cmake.org/download/), and the Visual Studio C++ Build Tools. Songbird builds its Opus codec from source on Windows.
-2. Create a Discord application and bot in the [Discord Developer Portal](https://discord.com/developers/applications). Copy its bot token.
-3. Invite the bot to your server with the `bot` and `applications.commands` scopes, and grant it View Channels, Connect, and Speak permissions.
-4. Run the app and open **Settings** to enter the Discord bot token and authorized Discord user IDs. Optionally set a guild ID and Spotify Connect device name there.
-5. Alternatively, copy `.env.example` to `.env` for environment-based configuration, including headless use. Saved settings take precedence over matching environment variables.
-6. Spotify Connect requires a Spotify Premium account.
-7. From this folder, run:
+## Configuration
 
-   ```powershell
-   cargo run --release
-   ```
+Everything can be set from the **Settings** panel. Alternatively, copy [`.env.example`](.env.example) to `.env` next to the exe (useful for headless mode). Saved settings take precedence over environment variables.
 
-The small desktop control panel opens by default. Select **Start bot** to connect Discord and advertise the Spotify receiver; use **Stop bot** to shut both services down cleanly. Settings lets you update the Discord token (masked), authorized users, guild scope, and Spotify device name. Secret credentials are stored in Windows Credential Manager; non-secret settings are stored under `%APPDATA%\VoiceRoomBot`. Keep the Discord bot token private; do not commit `.env` or share the token.
+| Variable                | Description                                                      |
+|-------------------------|------------------------------------------------------------------|
+| `DISCORD_TOKEN`         | Discord bot token.                                               |
+| `BOT_CONTROL_USER_IDS`  | Comma-separated Discord user IDs allowed to control the bot.     |
+| `SPOTIFY_DEVICE_NAME`   | Name shown in Spotify (default `Discord Music Receiver`).       |
+| `DISCORD_GUILD_ID`      | Optional server ID for instant slash-command registration.       |
+| `RUST_LOG`              | Log filter, e.g. `warn,voice_room_bot=debug`.                    |
 
-To run without the desktop panel (for example, on a server), use:
+Run without the window with `voice-room-bot.exe --headless` (Ctrl+C to stop).
+
+### Where data is stored
+
+- **Secrets** (Discord token, Spotify session): Windows Credential Manager
+- **Settings and Spotify device ID**: `%APPDATA%\VoiceRoomBot`
+- **Logs** (rotated daily, last 7 kept): `%LOCALAPPDATA%\VoiceRoomBot\Logs`
+
+## Troubleshooting
+
+- **The receiver doesn't appear in Spotify**: make sure both devices are on the same network, and that VPNs, guest Wi-Fi isolation or the firewall aren't blocking mDNS.
+- **The bot joins but is silent**: check that it has the *Speak* permission in that channel.
+- **Slash commands don't show up**: global commands can take a while to appear; set `DISCORD_GUILD_ID` for instant registration.
+- **Need to re-pair Spotify**: use **Forget Spotify pairing** in Settings, restart the bot and select it again in Spotify.
+
+## Building from source
+
+Install [Rust](https://www.rust-lang.org/tools/install) (MSVC toolchain), [CMake](https://cmake.org/download/) and the Visual Studio C++ Build Tools (Opus is compiled from source), then run:
 
 ```powershell
+cargo run --release              # desktop panel
 cargo run --release -- --headless
+cargo test
 ```
 
-Press Ctrl+C to stop headless mode.
+The exe is written to `target\release\voice-room-bot.exe`. Pushing a `v*` tag builds it in CI and publishes a GitHub release. See [`docs/architecture.md`](docs/architecture.md) for how the code is organized.
 
-## Logs
+## Disclaimer
 
-The bot writes logs to the console and to plain-text files rotated daily. It keeps up to seven matching daily files; this limits file count, not total disk usage. Log files are stored at:
-
-- Windows: `%LOCALAPPDATA%\VoiceRoomBot\Logs`
-- macOS: `~/Library/Logs/VoiceRoomBot`
-- Linux and other Unix systems: `$XDG_STATE_HOME/VoiceRoomBot/Logs`, or `~/.local/state/VoiceRoomBot/Logs` when `XDG_STATE_HOME` is unset
-
-By default, the bot logs its own informational events and warnings from dependencies. Set `RUST_LOG` to adjust filtering, for example in PowerShell:
-
-```powershell
-$env:RUST_LOG = 'warn,voice_room_bot=debug'
-cargo run --release
-```
-
-The application does not intentionally log Discord tokens or Spotify credentials. Avoid broad dependency `debug`/`trace` filters when handling logs that may contain sensitive service diagnostics.
-
-## Spotify playback
-
-1. Start the bot. The receiver is advertised on the local network as the configured `SPOTIFY_DEVICE_NAME` (default `Discord Music Receiver`).
-2. Select the receiver in Spotify. Keep the phone and bot on the same LAN and allow the bot through Windows Firewall for private networks; discovery uses mDNS and the receiver also accepts local-network connections.
-3. Run `/join` in the Discord server, then start or transfer Spotify playback to the receiver from the app. Use the app for playlist selection, pause, skip, seek, and volume.
-4. Run `/leave` from the voice channel where the bot is connected to stop forwarding audio and disconnect.
-
-Spotify Connect credentials are stored in the current Windows user's Credential Manager. Any Spotify app on the local network can pair with the receiver; a failed new login does not replace a working session. The Settings panel can show or forget the saved pairing. The receiver's stable device ID is stored under `%APPDATA%\VoiceRoomBot\Spotify`. Spotify Connect is unofficial, depends on Spotify's service behavior, and may stop working if Spotify changes that service. Ensure your use complies with applicable service terms and music-streaming rights.
-
-## Build a standalone executable
-
-```powershell
-cargo build --release
-```
-
-The executable is `target\release\voice-room-bot.exe`. Keep `.env` alongside it only if relying on environment-based configuration. Spotify device authorization is performed in the Spotify app; desktop audio capture, virtual cables, and FFmpeg are not used.
-
-## Notes
-
-- Required Discord gateway intents: Guilds and Guild Voice States (both are enabled in the app).
-- Only IDs listed in `BOT_CONTROL_USER_IDS` can invoke commands. A controller must be in the bot's current voice channel to leave it, and the bot serves one voice channel across all servers at a time.
-- Spotify Connect discovery is local-network based. VPNs, guest Wi-Fi isolation, or restrictive firewalls can prevent the phone from seeing the receiver.
+This project is not affiliated with Spotify or Discord. It relies on an unofficial Spotify Connect implementation ([librespot](https://github.com/librespot-org/librespot)), which may stop working if Spotify changes its service. It is meant for personal use on your own network. Make sure your use complies with Spotify's and Discord's terms of service.
